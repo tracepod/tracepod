@@ -42,9 +42,11 @@ the hardened image. Consequences:
 - A package with **zero owned files** is skipped: with no file evidence there is
   nothing to prove absent. In practice this means only file-owning **OS
   packages** (dpkg/apk/rpm) appear; language-ecosystem packages syft catalogs
-  without an owned-file list never do. The hardened image is `FROM scratch` and
-  carries no package database, so package presence can only be asserted through
-  file presence — which is exactly what this manifest does.
+  without an owned-file list never do. Package presence is asserted through
+  file presence. The trimmed package database the hardener writes into the
+  image (see [os-identity.md](../os-identity.md)) applies the same rule, so a
+  package is either listed in the hardened image's database or listed here,
+  never both.
 
 ## How it is derived
 
@@ -57,7 +59,11 @@ the hardened image. Consequences:
 3. The retained set is the finalised manifest file set (post ELF resolution,
    scratch-compat, includes/ensures, and symlink-target expansion) — i.e. the
    true hardened-image contents.
-4. `removed = { p ∈ source-packages : owned(p) ∩ retained = ∅ }`, with evidence
+4. `removed = { p ∈ source-packages : owned(p) ∩ retained = ∅ }`. A path
+   matches whether it is spelled as written or with its parent directories
+   resolved in the source tree, so a package that owns `/bin/bash` counts as
+   retained when the image keeps `/usr/bin/bash` through the usrmerge `/bin`
+   symlink. Evidence
    paths sorted and de-duplicated, output sorted by purl.
 
 No analysis the pipeline has not already performed is re-run beyond the source

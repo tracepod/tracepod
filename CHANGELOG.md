@@ -6,6 +6,42 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Hardened images now keep the source image's OS identity, so vulnerability
+  scanners name the distribution release and find the packages that are
+  still in the image. Before, the image had no `/etc/os-release` and no
+  package database (nothing opens them at runtime): syft named the OS
+  "Debian" with no version, packages found through ELF package notes were
+  matched against every Debian release (for example CVE-2022-4899 on
+  `libzstd` from `debian:11` data in a Debian 13 image), and libraries without
+  a package note were not reported at all. The hardener now keeps
+  `/etc/os-release`, the file it points to (`/usr/lib/os-release`, the
+  symlink is kept) and `/etc/debian_version`, `/etc/alpine-release`,
+  `/etc/redhat-release`, `/etc/system-release`, `/etc/system-release-cpe` when
+  present, and writes a trimmed package database that lists only the packages
+  with at least one file still in the image: dpkg `status` plus those
+  packages' `info/*.md5sums` and `*.conffiles` (distroless `status.d/` files
+  are kept per package), or apk `lib/apk/db/installed`. Whole source
+  databases are never copied: they list removed packages and produce false
+  findings. rpm databases are not trimmed and not kept (os-release only). On
+  `debian:12-slim`, `python:3.12-slim` and `postgres:16` builds, grype on the
+  hardened image or its SBOM now reports exactly the source image's findings
+  for the packages that remain (see [docs/os-identity.md](docs/os-identity.md)).
+  The added files take 43-324 KB on those images. Opt out with
+  `harden build --no-os-identity` (`BuildOptions.SkipOSIdentity`). Layer
+  digests change for every image with an os-release or package database.
+  `BuildResult` reports `OSIdentityPaths` and `PackageDB`; the new
+  `included_because` values `os-identity` and `package-db` do not lower the
+  confidence score.
+
+### Fixed
+
+- The removal manifest no longer reports a package as removed when the image
+  keeps its files under a usrmerge spelling (the package owns `/bin/bash`, the
+  image keeps `/usr/bin/bash`). Owned paths are now also matched with their
+  parent directories resolved in the source tree.
+
 ## [0.2.15] - 2026-11-24
 
 ### Changed

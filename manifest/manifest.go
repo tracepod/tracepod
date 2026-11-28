@@ -124,6 +124,30 @@ const (
 	SourceEnsureFile ObservationSource = "ensure-file"
 )
 
+// IncludedBecause values of the SourceManual entries the hardener adds by
+// itself (not the operator). They never lower the confidence score.
+const (
+	// IncludedBecauseScratchCompat marks files a FROM-scratch image needs
+	// (/etc/passwd, CA bundle, dynamic linker, ...).
+	IncludedBecauseScratchCompat = "scratch-compat"
+	// IncludedBecauseOSIdentity marks the os-release files kept so
+	// vulnerability scanners can identify the distribution release.
+	IncludedBecauseOSIdentity = "os-identity"
+	// IncludedBecausePackageDB marks the trimmed package database (and the
+	// package info files scanners read with it).
+	IncludedBecausePackageDB = "package-db"
+)
+
+// IsHardenerAdded reports whether a manual entry with this IncludedBecause
+// was added by the hardener itself rather than by the operator.
+func IsHardenerAdded(includedBecause string) bool {
+	switch includedBecause {
+	case IncludedBecauseScratchCompat, IncludedBecauseOSIdentity, IncludedBecausePackageDB:
+		return true
+	}
+	return false
+}
+
 // AccessMode records the file-access type observed at the openat call.
 // Multiple modes may be set on a single FileEntry if the file was opened
 // with different modes across separate opens.
