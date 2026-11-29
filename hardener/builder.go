@@ -73,6 +73,14 @@ type BuildOptions struct {
 	// non-directory symlink in the source image.
 	EnsurePaths []EnsureEntry
 
+	// SkipOSIdentity, when true, leaves out the source image's OS identity:
+	// the os-release files and the trimmed package database (dpkg status and
+	// the kept packages' md5sums/conffiles, or apk installed) that list the
+	// packages still present in the hardened image. Kept by default so that
+	// vulnerability scanners identify the distribution release and its
+	// packages correctly. See docs/os-identity.md.
+	SkipOSIdentity bool
+
 	// RecordInventory, when true, populates BuildResult.Inventory with every
 	// path of the extracted source filesystem and whether the hardened layer
 	// retains it. Off by default: large images can have 100k+ paths.
@@ -115,6 +123,14 @@ type BuildResult struct {
 
 	// EnsuredCount is the number of ensure-dir + ensure-file entries added to the layer.
 	EnsuredCount int
+
+	// OSIdentityPaths are the os-release (and similar) files kept so scanners
+	// can identify the distribution release. Empty with SkipOSIdentity.
+	OSIdentityPaths []string
+
+	// PackageDB summarises the trimmed package database written into the
+	// image (zero value: none found, unsupported format, or SkipOSIdentity).
+	PackageDB PackageDBSummary
 
 	// SourceDigest is the digest of the pulled source image.
 	SourceDigest v1.Hash
@@ -300,12 +316,19 @@ func BuildImage(
 		return BuildResult{}, err
 	}
 
+	// Keep the OS identity (os-release + trimmed package database). Runs on
+	// the final file set: the database lists the packages that set retains.
+	var osID osIdentityResult
+	if !opts.SkipOSIdentity {
+		osID = keepOSIdentity(m, stagingDir)
+	}
+
 	// Build a deterministic, gzip-compressed tar layer from the final file set.
 	// The opener runs several times with identical output; each run stores the
 	// same skip count, so the value is stable once the layer has been digested.
 	var skippedProbes atomic.Int64
 	layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
-		return buildLayerCounting(m, stagingDir, meta, &skippedProbes)
+		return buildLayerContent(m, stagingDir, meta, osID.Overrides, &skippedProbes)
 	})
 	if err != nil {
 		return BuildResult{}, fmt.Errorf("create OCI layer: %w", err)
@@ -374,6 +397,8 @@ func BuildImage(
 		MissingIncludes:       missingIncludes,
 		MissingIncludeReasons: missingIncludeReasons,
 		EnsuredCount:          ensuredCount,
+		OSIdentityPaths:       osID.Paths,
+		PackageDB:             osID.PackageDB,
 		SkippedProbePaths:     int(skippedProbes.Load()),
 		SourceDigest:          sourceDigest,
 		SourceSize:            sourceSize,
@@ -400,7 +425,9 @@ func BuildImage(
 			result.Inventory = nil
 		}
 	}
-	removalManifest, removalErr := GenerateRemovalManifest(ctx, stagingDir, RetainedSetFromKeys(retained), RemovalMeta{
+	// The same retained-path rule decides the trimmed package database, so a
+	// package is never both listed in the image and reported removed.
+	removalManifest, removalErr := generateRemovalManifest(ctx, stagingDir, newRetainedSet(stagingDir, retained).has, RemovalMeta{
 		SourceDigest:    sourceDigest.String(),
 		SourcePlatform:  opts.Platform,
 		HardenedDigest:  digest.String(),
@@ -580,7 +607,7 @@ func addScratchCompatEntry(m *manifest.Manifest, path string, t time.Time) {
 		FirstSeen:       t,
 		LastSeen:        t,
 		Count:           0,
-		IncludedBecause: "scratch-compat",
+		IncludedBecause: manifest.IncludedBecauseScratchCompat,
 	}
 }
 
@@ -602,11 +629,19 @@ func buildLayer(m *manifest.Manifest, stagingDir string) (io.ReadCloser, error) 
 // skipped is non-nil, how many manifest paths were left out of the layer
 // because they lie beneath a non-directory.
 func buildLayerCounting(m *manifest.Manifest, stagingDir string, meta stagingMeta, skipped *atomic.Int64) (io.ReadCloser, error) {
+	return buildLayerContent(m, stagingDir, meta, nil, skipped)
+}
+
+// buildLayerContent is buildLayerCounting where each regular file whose
+// in-image path is a key of overrides carries that content instead of the
+// staged file's (the trimmed package database); its header still comes from
+// the source metadata.
+func buildLayerContent(m *manifest.Manifest, stagingDir string, meta stagingMeta, overrides map[string][]byte, skipped *atomic.Int64) (io.ReadCloser, error) {
 	pr, pw := io.Pipe()
 	go func() {
 		gw := gzip.NewWriter(pw)
 		tw := tar.NewWriter(gw)
-		n, err := writeLayerEntries(tw, m, stagingDir, meta)
+		n, err := writeLayerEntries(tw, m, stagingDir, meta, overrides)
 		if skipped != nil {
 			skipped.Store(int64(n))
 		}
@@ -678,7 +713,7 @@ func writeTarEntries(tw *tar.Writer, m *manifest.Manifest, stagingDir string) er
 // writeTarEntriesCounting is writeTarEntries that also returns the number of
 // paths skipped because a parent component is not a directory.
 func writeTarEntriesCounting(tw *tar.Writer, m *manifest.Manifest, stagingDir string) (skipped int, err error) {
-	return writeLayerEntries(tw, m, stagingDir, nil)
+	return writeLayerEntries(tw, m, stagingDir, nil, nil)
 }
 
 // writeLayerEntries is writeTarEntriesCounting with source metadata: a path
@@ -688,7 +723,7 @@ func writeTarEntriesCounting(tw *tar.Writer, m *manifest.Manifest, stagingDir st
 // only the content and symlink target come from the staging tree. This is
 // what makes the layer independent of the user the hardener runs as. Paths
 // absent from meta (ensure entries, nil meta) keep the lstat-derived defaults.
-func writeLayerEntries(tw *tar.Writer, m *manifest.Manifest, stagingDir string, meta stagingMeta) (skipped int, err error) {
+func writeLayerEntries(tw *tar.Writer, m *manifest.Manifest, stagingDir string, meta stagingMeta, overrides map[string][]byte) (skipped int, err error) {
 	// Expand symlink targets before building the sorted path list so that
 	// symlinks pointing to targets absent from the manifest (e.g. python→python3,
 	// libz.so.1→libz.so.1.3.1) produce a non-dangling layer.
@@ -842,6 +877,26 @@ func writeLayerEntries(tw *tar.Writer, m *manifest.Manifest, stagingDir string, 
 			emittedNonDirs[path] = struct{}{}
 
 		default:
+			if content, ok := overrides[path]; ok && info.Mode().IsRegular() {
+				hdr := &tar.Header{
+					Typeflag: tar.TypeReg,
+					Name:     tarPath,
+					Mode:     int64(info.Mode().Perm()),
+					ModTime:  zeroTime,
+				}
+				if sm != nil && sm.Typeflag == tar.TypeReg {
+					hdr = sm.header(tar.TypeReg, tarPath)
+				}
+				hdr.Size = int64(len(content))
+				if err := tw.WriteHeader(hdr); err != nil {
+					return skipped, fmt.Errorf("tar file header %s: %w", path, err)
+				}
+				if _, err := tw.Write(content); err != nil {
+					return skipped, fmt.Errorf("tar file body %s: %w", path, err)
+				}
+				emittedNonDirs[path] = struct{}{}
+				continue
+			}
 			f, err := os.Open(src)
 			if err != nil {
 				return skipped, fmt.Errorf("open %s: %w", src, err)

@@ -80,7 +80,7 @@ The score starts at 100 and penalties are subtracted for each signal detected.
 
 ### Manual entries (−5 per entry, capped at −25)
 
-**Trigger:** The manifest contains `source: "manual"` entries that were not added by the hardener itself (i.e. `included_because` is not exactly `"scratch-compat"`).
+**Trigger:** The manifest contains `source: "manual"` entries that were not added by the hardener itself (i.e. `included_because` is not `"scratch-compat"`, `"os-identity"` or `"package-db"`).
 
 **What this means:** Each manual entry represents a path that the eBPF sensor did not observe during profiling. You added it because you knew it was needed — but the sensor didn't see it. This is a coverage gap.
 
@@ -89,7 +89,7 @@ The score starts at 100 and penalties are subtracted for each signal detected.
 - For static content: send HTTP requests to those paths during profiling
 - For dlopen paths: exercise the code paths that load those libraries
 
-**Note:** Scratch-compatibility entries (`/etc/passwd`, `/etc/group`, dynamic linker, TLS certs) are added automatically by the hardener and are **not** penalised — they are structural necessities, not coverage gaps.
+**Note:** Scratch-compatibility entries (`/etc/passwd`, `/etc/group`, dynamic linker, TLS certs) and the OS identity entries (os-release files and the trimmed package database, see [os-identity.md](os-identity.md)) are added automatically by the hardener and are **not** penalised — they are structural necessities, not coverage gaps.
 
 ---
 

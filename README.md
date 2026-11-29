@@ -204,6 +204,7 @@ Source:      nginx:1.25-alpine (sha256:fac2017f...)
 Auth:        anonymous
 Registry:    docker.io
 Files:       312 (289 direct, 23 inferred-elf, 0 manual/scratch-compat)
+OS identity: /etc/alpine-release, /etc/os-release; apk database: 9 of 66 packages
 Confidence:  88/100 (High)
 Layer:       8.3 MB (sha256:...)
 OCI layout:  /tmp/hardened-nginx
@@ -215,6 +216,7 @@ Key things to check:
 - **Confidence** should be 70+ for a production build; see [docs/CONFIDENCE.md](docs/CONFIDENCE.md) for what lowers the score
 - **Files** count should be non-zero — a count of 0 direct observations means the sensor was not active or profiling did not capture any file-opens
 - `resolv.conf` absent is **expected** — the container runtime provides it; exit code 2 is returned only for other missing scratch-compat files
+- **OS identity** lists the os-release files and the trimmed package database kept so vulnerability scanners identify the distribution release and the packages still in the image (see [docs/os-identity.md](docs/os-identity.md))
 - If `harden build` exits 0 but the hardened image fails to start, run [`harden diagnose`](#when-a-hardened-image-fails-harden-diagnose-and-harden-explain) on its log, or run with `--verbose` and use `--include` to add missing directories
 
 ### Standalone (single Linux host, no Kubernetes)
@@ -281,6 +283,7 @@ docker run --rm myapp:hardened nginx -t
 | `--allow-empty` | Build even when the manifest has zero `direct` (eBPF-observed) entries (default: refuse — see exit code `3` below) |
 | `--inventory-out <path>` | Write the file inventory JSON to this path instead of `<output>/inventory.json` |
 | `--no-inventory` | Do not record or write the file inventory |
+| `--no-os-identity` | Leave out the os-release files and the trimmed package database (default: kept, see [docs/os-identity.md](docs/os-identity.md)) |
 
 Run `harden build -help` or `harden extract -help` for the full flag reference.
 

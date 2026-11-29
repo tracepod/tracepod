@@ -57,6 +57,7 @@ func runBuild(args []string) int {
 		sbomSignTlog       = fs.Bool("sbom-sign-tlog-upload", false, "Also upload the SBOM signatures, with the public key and SBOM digests, to the public Sigstore transparency log (default: off, signing makes no network call)")
 		smokeTest          = fs.Bool("smoke-test", false, "After building, load the image into the local Docker daemon and run it briefly — fails the build if the minimized image cannot boot")
 		smokeWindow        = fs.Duration("smoke-window", 5*time.Second, "How long the smoke-test container must survive (requires --smoke-test)")
+		noOSIdentity       = fs.Bool("no-os-identity", false, "Leave out the os-release files and the trimmed package database that let vulnerability scanners identify the distribution release and the packages still in the image (default: kept)")
 		allowEmpty         = fs.Bool("allow-empty", false, "Build even when the manifest has zero direct (eBPF-observed) entries (default: refuse)")
 		inventoryOut       = fs.String("inventory-out", "", "Write the file inventory JSON to this path (default: <output>/inventory.json)")
 		noInventory        = fs.Bool("no-inventory", false, "Do not record or write the file inventory")
@@ -135,6 +136,7 @@ func runBuild(args []string) int {
 		EnsurePaths:     ensurePaths,
 		HardenerVersion: version,
 		RecordInventory: !*noInventory,
+		SkipOSIdentity:  *noOSIdentity,
 	}
 
 	result, err := hardener.BuildImage(ctx, *sourceRef, m, *outputDir, opts)
@@ -164,6 +166,9 @@ func runBuild(args []string) int {
 	if result.SkippedProbePaths > 0 {
 		fmt.Printf("Skipped:     %d observed %s beneath a non-directory (for example \"file.php/.htaccess\"); they cannot exist in the image\n",
 			result.SkippedProbePaths, pluralStr(result.SkippedProbePaths, "path", "paths"))
+	}
+	if line := osIdentityLine(result); line != "" {
+		fmt.Printf("OS identity: %s\n", line)
 	}
 	fmt.Printf("Confidence:  %s\n", formatConfidence(confidence, *verbose))
 	fmt.Printf("Layer:       %s (%s)\n", humanBytes(result.LayerSize), result.LayerDigest)
@@ -364,4 +369,21 @@ func containsStr(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+// osIdentityLine summarises the OS identity kept in the image, e.g.
+// "/etc/os-release, /usr/lib/os-release; dpkg database: 15 of 87 packages".
+func osIdentityLine(r hardener.BuildResult) string {
+	var parts []string
+	if len(r.OSIdentityPaths) > 0 {
+		parts = append(parts, strings.Join(r.OSIdentityPaths, ", "))
+	}
+	if r.PackageDB.Format != "" {
+		if r.PackageDB.Whole {
+			parts = append(parts, fmt.Sprintf("%s database: kept whole (%d packages, included or observed)", r.PackageDB.Format, r.PackageDB.Total))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s database: %d of %d packages", r.PackageDB.Format, r.PackageDB.Kept, r.PackageDB.Total))
+		}
+	}
+	return strings.Join(parts, "; ")
 }

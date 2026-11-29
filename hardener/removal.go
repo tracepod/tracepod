@@ -99,6 +99,16 @@ type SourcePackage struct {
 // Output is deterministic: removed packages sorted by purl, evidence paths sorted
 // and de-duplicated.
 func ComputeRemovedSet(sources []SourcePackage, retained map[string]struct{}) []RemovedPackage {
+	return computeRemovedSet(sources, func(p string) bool {
+		_, ok := retained[p]
+		return ok
+	})
+}
+
+// computeRemovedSet is ComputeRemovedSet with the retained-path lookup as a
+// predicate (BuildImage passes retainedSet.has, which also matches paths
+// spelled through a symlinked parent directory such as usrmerge /bin).
+func computeRemovedSet(sources []SourcePackage, retained func(string) bool) []RemovedPackage {
 	out := make([]RemovedPackage, 0, len(sources))
 	for _, p := range sources {
 		paths := uniqueSortedPaths(p.Paths)
@@ -107,7 +117,7 @@ func ComputeRemovedSet(sources []SourcePackage, retained map[string]struct{}) []
 		}
 		retainedAny := false
 		for _, path := range paths {
-			if _, ok := retained[path]; ok {
+			if retained(path) {
 				retainedAny = true
 				break
 			}
@@ -147,6 +157,15 @@ func RetainedSetFromKeys(paths []string) map[string]struct{} {
 // build consumed, so the package view and the file view are provably of one
 // image (no re-pull, no re-resolve).
 func GenerateRemovalManifest(ctx context.Context, rootDir string, retained map[string]struct{}, meta RemovalMeta) (*RemovalManifest, error) {
+	return generateRemovalManifest(ctx, rootDir, func(p string) bool {
+		_, ok := retained[p]
+		return ok
+	}, meta)
+}
+
+// generateRemovalManifest is GenerateRemovalManifest with the retained-path
+// lookup as a predicate.
+func generateRemovalManifest(ctx context.Context, rootDir string, retained func(string) bool, meta RemovalMeta) (*RemovalManifest, error) {
 	sources, syftVersion, err := scanSourcePackages(ctx, rootDir)
 	if err != nil {
 		return nil, err
@@ -162,7 +181,7 @@ func GenerateRemovalManifest(ctx context.Context, rootDir string, retained map[s
 			Hardener: meta.HardenerVersion,
 			Syft:     syftVersion,
 		},
-		Removed: ComputeRemovedSet(sources, retained),
+		Removed: computeRemovedSet(sources, retained),
 	}, nil
 }
 

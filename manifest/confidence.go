@@ -21,7 +21,7 @@ import (
 const (
 	penaltyEmptyProfile        = 60 // 0 direct entries → catastrophic signal
 	penaltyZeroDuration        = 20 // profile_start == profile_end → likely bad data
-	penaltyManualPerEntry      = 5  // per user manual entry (scratch-compat excluded)
+	penaltyManualPerEntry      = 5  // per user manual entry (hardener-added entries excluded)
 	penaltyManualCap           = 25 // ceiling for manual-entry signal
 	penaltyStartupRacePerEntry = 3  // per "startup-race" entry (stacks with manual)
 	penaltyStartupRaceCap      = 12
@@ -86,7 +86,7 @@ func ComputeConfidence(m *Manifest, minProfileDuration time.Duration) Confidence
 	// Pass 1: classify entries and build index of direct paths.
 	var directCount int
 	directPaths := make(map[string]bool, len(m.Files))
-	var userManual []FileEntry // manual entries excluding scratch-compat
+	var userManual []FileEntry // manual entries excluding hardener-added ones
 
 	for path, e := range m.Files {
 		switch e.Source {
@@ -94,9 +94,10 @@ func ComputeConfidence(m *Manifest, minProfileDuration time.Duration) Confidence
 			directCount++
 			directPaths[path] = true
 		case SourceManual:
-			// scratch-compat entries are added by the hardener itself (not the user)
-			// and must not count against the confidence score.
-			if e.IncludedBecause != "scratch-compat" {
+			// scratch-compat, os-identity and package-db entries are added by
+			// the hardener itself (not the user) and must not count against
+			// the confidence score.
+			if !IsHardenerAdded(e.IncludedBecause) {
 				userManual = append(userManual, e)
 			}
 		}
