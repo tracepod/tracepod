@@ -6,6 +6,8 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+## [0.2.17] - 2026-12-05
+
 ### Fixed
 
 - The sensor no longer exits silently when containerd drops its NRI
@@ -605,7 +607,8 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 - `schema_version` changed type from string (`"1"`) to integer (`2`). Consumers
   must treat a string `schema_version` (or its absence) as a legacy v1 profile.
 
-[Unreleased]: https://github.com/tracepod/tracepod/compare/v0.2.16...HEAD
+[Unreleased]: https://github.com/tracepod/tracepod/compare/v0.2.17...HEAD
+[0.2.17]: https://github.com/tracepod/tracepod/compare/v0.2.16...v0.2.17
 [0.2.16]: https://github.com/tracepod/tracepod/compare/v0.2.15...v0.2.16
 [0.2.15]: https://github.com/tracepod/tracepod/compare/v0.2.14...v0.2.15
 [0.2.14]: https://github.com/tracepod/tracepod/compare/v0.2.13...v0.2.14
