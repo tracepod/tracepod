@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/containerd/nri/pkg/api"
@@ -90,13 +91,21 @@ type Plugin struct {
 
 	// onStop is called after DenyCgroup. containerID and cgroupID match those
 	// provided to the corresponding onStart call. pod carries the Kubernetes
-	// metadata for the pod that owned this container.
+	// metadata for the pod that owned this container. It runs inside the
+	// StopContainer hook, so it must return quickly and leave slow work (disk,
+	// network) to another goroutine.
 	onStop func(containerID string, cgroupID uint64, pod PodMeta)
 
 	// allowNamespace, when set, decides whether a container is adopted from its
 	// pod namespace ("" = unknown). A container it rejects is never added to the
 	// BPF allowlist and never reaches onStart/onStop. nil adopts everything.
 	allowNamespace func(ns string) bool
+
+	// onClose is called when the runtime closes the NRI connection while the
+	// plugin is running (see connClosed). stopping is set by Stop so the close
+	// caused by our own shutdown is not reported as a lost connection.
+	onClose  func()
+	stopping atomic.Bool
 
 	mu      sync.Mutex
 	paths   map[string]string  // containerID → cgroupsPath (from CreateContainer)
@@ -125,12 +134,43 @@ func (p *Plugin) SetNamespaceFilter(allow func(ns string) bool) {
 	p.allowNamespace = allow
 }
 
+// SetOnClose installs the handler run when the runtime closes the NRI
+// connection (for example after a plugin hook overran its request timeout).
+// Without one, a lost connection is logged and the process exits with status 1.
+// Call it before Start.
+func (p *Plugin) SetOnClose(fn func()) {
+	p.onClose = fn
+}
+
+// exit is os.Exit, swapped in tests.
+var exit = os.Exit
+
+// connClosed handles a closed NRI connection. Without an explicit handler the
+// NRI stub library calls os.Exit(0): the process would end with a success
+// status and no log line, and the restart would adopt every container started
+// in the meantime as already running. The connection is not re-established in
+// process: a new registration replays Synchronize, which would adopt every
+// running container a second time. Exiting non-zero lets the restart policy
+// bring the sensor back with a clean state, and makes the failure visible.
+func (p *Plugin) connClosed() {
+	if p.stopping.Load() {
+		return // our own Stop closed it
+	}
+	fmt.Fprintln(os.Stderr, "sensor: ERROR: containerd closed the NRI plugin connection — no further container events will arrive; exiting with status 1")
+	if p.onClose != nil {
+		p.onClose()
+		return
+	}
+	exit(1)
+}
+
 // Start connects to the containerd NRI socket and begins receiving container
 // lifecycle events. It returns an error if the socket is unreachable.
 func (p *Plugin) Start() error {
 	s, err := stub.New(p,
 		stub.WithPluginName("tracepod-sensor"),
 		stub.WithPluginIdx("00"),
+		stub.WithOnClose(p.connClosed),
 	)
 	if err != nil {
 		return fmt.Errorf("create NRI stub: %w", err)
@@ -144,6 +184,7 @@ func (p *Plugin) Start() error {
 
 // Stop disconnects from NRI and releases the socket.
 func (p *Plugin) Stop() {
+	p.stopping.Store(true)
 	if p.nri != nil {
 		p.nri.Stop()
 	}
@@ -392,7 +433,8 @@ func expandSystemdCgroupPath(sliceWithExt, scopePrefix, scopeSuffix string) stri
 }
 
 // StopContainer is invoked by NRI when a container stops. It removes the
-// container's cgroup ID from the BPF allowlist.
+// container's cgroup ID from the BPF allowlist and hands the container to
+// onStop, which must not block (see onStop).
 func (p *Plugin) StopContainer(
 	_ context.Context,
 	pod *api.PodSandbox,
@@ -400,8 +442,10 @@ func (p *Plugin) StopContainer(
 ) ([]*api.ContainerUpdate, error) {
 	p.mu.Lock()
 	id, ok := p.ids[ctr.GetId()]
+	cached, haveCached := p.podMeta[ctr.GetId()]
 	delete(p.paths, ctr.GetId())
 	delete(p.ids, ctr.GetId())
+	delete(p.podMeta, ctr.GetId())
 	p.mu.Unlock()
 
 	if !ok {
@@ -421,19 +465,18 @@ func (p *Plugin) StopContainer(
 		// Fall back to cached metadata if NRI doesn't provide pod info at stop time.
 		ns := pod.GetNamespace()
 		name := pod.GetName()
-		if ns == "" {
-			if cached, ok := p.podMeta[ctr.GetId()]; ok {
-				ns = cached.Namespace
-				name = cached.Name
-			}
+		if ns == "" && haveCached {
+			ns = cached.Namespace
+			name = cached.Name
 		}
 		meta := PodMeta{
 			Namespace:   ns,
 			Name:        name,
 			Annotations: pod.GetAnnotations(),
 		}
+		// onStop must return promptly: this hook runs under containerd's plugin
+		// request timeout, and an overrun drops the connection (connClosed).
 		p.onStop(ctr.GetId(), id, meta)
 	}
-	delete(p.podMeta, ctr.GetId())
 	return nil, nil
 }

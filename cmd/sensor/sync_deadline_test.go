@@ -103,6 +103,7 @@ func TestSyncDeadline_StopRightAfterStartUsesStartResolve(t *testing.T) {
 	// Stop immediately — the async resolve (200ms) is still in flight.
 	r.onContainerStop("ctr-race000000000000000000000000000000000000000000000000000000", 22,
 		container.PodMeta{Namespace: "ns1", Name: "web-2"})
+	waitFlushed(t, r)
 
 	mu.Lock()
 	defer mu.Unlock()

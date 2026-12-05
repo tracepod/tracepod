@@ -103,8 +103,10 @@ func snapRouter(t *testing.T, url string, interval time.Duration, dep string) (*
 	return r, clk
 }
 
+// stopSnapCtr stops the container and waits for its queued final flush.
 func stopSnapCtr(r *cgroupRouter) {
 	r.onContainerStop(snapCtr, 1, container.PodMeta{Namespace: "ns", Name: "web-1"})
+	r.flushes.waitIdle(30 * time.Second)
 }
 
 func TestSnapshotInterval_RejectsBelowMinimum(t *testing.T) {

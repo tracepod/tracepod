@@ -37,6 +37,21 @@ Each event is filtered by cgroup namespace inode — only events from the target
 reach userspace. The sensor uses the containerd NRI (`StopContainer` hook) to learn when a
 container stops and submit the complete manifest.
 
+containerd bounds every NRI hook by its plugin request timeout (2s by default) and drops
+the plugin connection when a hook overruns it. The `StopContainer` hook therefore only
+takes the final snapshot of the container's in-memory profile and queues it; a pool of 8
+workers writes the manifest file and POSTs it to `--controller-url` in the background.
+The queue holds up to 1024 profiles; when it is full the profile is dropped with a
+warning in the sensor log. A container's final POST is always sent after any interim
+snapshot POST for it. On `SIGTERM`/`SIGINT` the sensor flushes every running container
+and waits up to 20s for the queue to drain, then logs how many deliveries were lost, if
+any.
+
+If containerd closes the NRI connection anyway, the sensor logs an error, flushes the
+same way and exits with status 1, so the restart is visible. It does not reconnect in
+process: a new registration would replay `Synchronize` and adopt every running
+container a second time.
+
 The three kprobes are:
 
 - **`kprobe/do_sys_openat2`** — fires on every file open. The raw user-space path string is

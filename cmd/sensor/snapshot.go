@@ -140,13 +140,16 @@ func (r *cgroupRouter) postInterim(ctx context.Context, c snapshotCandidate, now
 	t := c.target
 	t.postMu.Lock()
 	defer t.postMu.Unlock()
+	t.snapMu.Lock()
 	if t.closed {
+		t.snapMu.Unlock()
 		return // stopped or flushed since we collected it
 	}
 	if c.image != "" {
 		c.agg.SetImageRef(c.image)
 	}
 	snap := c.agg.Snapshot()
+	t.snapMu.Unlock()
 	if err := r.postSnapshot(ctx, t, c.dep, c.image, snap); err != nil {
 		r.mu.Lock()
 		log := now.Sub(t.lastFailLog) >= snapshotFailLogEvery || t.lastFailLog.IsZero()
