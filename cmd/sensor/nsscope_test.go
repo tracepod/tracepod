@@ -83,6 +83,7 @@ func TestNamespaceScope_ExcludedContainerNeverPostedOrWritten(t *testing.T) {
 	p, r, allower, dir := scopedSensor(t, mustScope(t, "", "kube-system"), srv.URL, res)
 
 	runContainer(t, p, "ctr-ks000000000000000000000000000000000000000000000000000000000", "kube-system", "coredns-abc")
+	waitFlushed(t, r)
 
 	if len(allower.allowed) != 0 {
 		t.Errorf("AllowCgroup called %d times for an excluded container", len(allower.allowed))
@@ -111,7 +112,7 @@ func TestNamespaceScope_ExcludedContainerNeverPostedOrWritten(t *testing.T) {
 func TestNamespaceScope_IncludeListProfilesOnlyListed(t *testing.T) {
 	srv, got, mu := postCapture(t)
 	res := &fakeResolver{dep: "web", image: "nginx:1.25"}
-	p, _, allower, dir := scopedSensor(t, mustScope(t, "shop,team-*", ""), srv.URL, res)
+	p, r, allower, dir := scopedSensor(t, mustScope(t, "shop,team-*", ""), srv.URL, res)
 
 	runContainer(t, p, "ctr-other00000000000000000000000000000000000000000000000000000", "other", "web-1")
 	if len(allower.allowed) != 0 {
@@ -122,6 +123,7 @@ func TestNamespaceScope_IncludeListProfilesOnlyListed(t *testing.T) {
 	if len(allower.allowed) != 1 {
 		t.Fatalf("AllowCgroup calls = %d, want 1 (team-a matches team-*)", len(allower.allowed))
 	}
+	waitFlushed(t, r)
 	mu.Lock()
 	defer mu.Unlock()
 	if len(*got) != 1 || (*got)[0].path != "/internal/profiles/team-a/web" {
@@ -148,6 +150,7 @@ func TestNamespaceScope_FlushDropsOutOfScopeKnownAtStop(t *testing.T) {
 		agg.RecordFile("/bin/sh", manifest.SourceDirect, []manifest.AccessMode{manifest.AccessExecute}, time.Now())
 	}
 	r.onContainerStop(id, 77, container.PodMeta{Namespace: "kube-system", Name: "late"})
+	waitFlushed(t, r)
 
 	mu.Lock()
 	defer mu.Unlock()

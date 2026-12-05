@@ -6,6 +6,23 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The sensor no longer exits silently when containerd drops its NRI
+  connection. The `StopContainer` hook wrote the manifest, waited up to 15s
+  for the owning workload lookup and POSTed to `--controller-url` (10s
+  timeout) before returning. Under load this overran containerd's NRI plugin
+  request timeout (2s by default), containerd closed the connection and the
+  NRI library ended the process with status 0 and no log line. Containers
+  that started while the sensor was restarting were then adopted as already
+  running, so their start was not observed. The hook now only takes the final snapshot and
+  queues it; 8 background workers write and POST it. The queue holds 1024
+  profiles and logs a warning when one is dropped. Per container, the final
+  POST still follows any interim snapshot POST. On `SIGTERM`/`SIGINT` the
+  sensor flushes running containers and waits up to 20s for queued
+  deliveries. If the NRI connection is lost anyway, the sensor logs an error,
+  flushes the same way and exits with status 1.
+
 ## [0.2.16] - 2026-11-29
 
 ### Changed

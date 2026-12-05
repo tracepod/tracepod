@@ -49,6 +49,7 @@ func TestFlushAll_DeniesEveryCgroup(t *testing.T) {
 		cgroupFSPath: make(map[uint64]string),
 		targets:      make(map[uint64]*postTarget),
 		denyList:     manifest.DefaultDenyList(),
+		flushes:      newFlushQueue(flushQueueSize, 1),
 		allower:      allower,
 		// profileDir and controllerURL both empty: flush is a no-op sink, so
 		// the test exercises the claim/deny bookkeeping in isolation.
@@ -94,6 +95,7 @@ func TestFlushAll_NilAllowerIsSafe(t *testing.T) {
 		cgroupFSPath: make(map[uint64]string),
 		targets:      make(map[uint64]*postTarget),
 		denyList:     manifest.DefaultDenyList(),
+		flushes:      newFlushQueue(flushQueueSize, 1),
 		allower:      nil,
 	}
 	r.aggs[7] = manifest.NewAggregator("ctr-nil", "")

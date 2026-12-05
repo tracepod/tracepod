@@ -215,14 +215,30 @@ func main() {
 		}
 	}
 
+	// One shutdown sequence for SIGTERM/SIGINT and for a lost NRI connection:
+	// flush every in-flight container profile BEFORE tearing down the probe, so a
+	// sensor restart/rollout/node-drain does not silently drop the generation of
+	// every currently-tracked container (OSS-5 secondary loss). Closing the ring
+	// buffer reader then unblocks consumer.Run(), and main exits with the
+	// trigger's status.
+	sd := &shutdown{steps: func() {
+		// Stop the interim loop first so no interim POST can follow the flush.
+		stopSnapshots()
+		router.flushAll()
+		p.Close()
+	}}
+
 	// Connect the NRI plugin so containerd can push container lifecycle events.
 	// Outside --cgroup-path mode, NRI is the sensor's only discovery mechanism —
 	// a sensor that can't reach it would otherwise sit there tracing nothing
 	// while still reporting healthy, so we refuse to run instead (kubelet then
 	// surfaces the failure as CrashLoopBackOff). --cgroup-path mode never
 	// depends on NRI, so it keeps the warn-and-continue behavior.
+	// A lost connection (containerd drops a plugin whose hook overruns its
+	// request timeout) runs the shutdown sequence and exits 1, never silently 0.
 	plugin := container.NewPlugin(p, router.onContainerStart, router.onContainerStop)
 	plugin.SetNamespaceFilter(scope.Allows)
+	plugin.SetOnClose(sd.onNRIClosed)
 	if err := plugin.Start(); err != nil {
 		if nriFailureIsFatal(*cgroupPath) {
 			fmt.Fprintf(os.Stderr, "fatal: NRI unavailable (%v) — refusing to run: no containers would be traced. Enable NRI in containerd (docs/KNOWN-LIMITATIONS.md §0.6) or run hack/discovery-probe.sh on this node.\n", err)
@@ -234,24 +250,18 @@ func main() {
 		defer plugin.Stop()
 	}
 
-	// On SIGINT/SIGTERM, flush every in-flight container profile BEFORE tearing
-	// down the probe, so a sensor restart/rollout/node-drain does not silently drop
-	// the generation of every currently-tracked container (OSS-5 secondary loss).
-	// Closing the ring buffer reader then unblocks consumer.Run(), which returns
-	// nil and lets main exit cleanly.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sig
-		fmt.Fprintln(os.Stderr, "sensor: signal received — flushing in-flight profiles")
-		// Stop the interim loop first so no interim POST can follow the flush.
-		stopSnapshots()
-		router.flushAll()
-		p.Close()
+		sd.begin("signal received", 0)
 	}()
 
 	if err := c.Run(); err != nil {
 		log.Fatalf("consumer: %v", err)
+	}
+	if code := sd.Code(); code != 0 {
+		os.Exit(code)
 	}
 }
 
@@ -299,6 +309,10 @@ type cgroupRouter struct {
 	probe           *probe.Probe      // BPF-side counters (reserve/read failures)
 	consumer        *ringbuf.Consumer // decode_failed counter; set in main before plugin.Start
 	untrackedCgroup atomic.Uint64     // events for an allowed cgroup with no live aggregator
+
+	// flushes delivers captured profiles (file write, workload lookup wait,
+	// POST) off the NRI hook goroutine; see flushqueue.go.
+	flushes *flushQueue
 }
 
 func newRouter(p *probe.Probe, profileDir, controllerURL, nodeName string, resolver sensor.WorkloadResolver, verbose bool) *cgroupRouter {
@@ -323,6 +337,7 @@ func newRouter(p *probe.Probe, profileDir, controllerURL, nodeName string, resol
 		verbose:       verbose,
 		probe:         p,
 		allower:       allower,
+		flushes:       newFlushQueue(flushQueueSize, flushWorkers),
 	}
 }
 
@@ -389,11 +404,17 @@ type postTarget struct {
 	// live fallback is the path that races pod/ReplicaSet GC).
 	resolveDone chan struct{}
 
-	// postMu serialises every POST for this container (interim and terminal) and
-	// the snapshot taken for it, so snapshots reach the controller in increasing
-	// profile_end order and the final flush is always the last one sent.
-	// closed is set (under postMu) by flush; once set no interim POST may start.
+	// postMu serialises every POST for this container (interim and terminal), so
+	// snapshots reach the controller in increasing profile_end order and the
+	// final flush is always the last one sent. It can be held for a whole POST,
+	// so the NRI hook never takes it.
+	//
+	// snapMu is held only while a snapshot is taken. closed is set under it by
+	// captureFlush, together with the final snapshot; an interim snapshot checks
+	// it under the same lock, so no interim snapshot is newer than the final one
+	// and none starts after the stop.
 	postMu sync.Mutex
+	snapMu sync.Mutex
 	closed bool
 
 	// nextSnapshotAt schedules the next interim snapshot; lastFailLog rate-limits
@@ -549,10 +570,12 @@ func (r *cgroupRouter) resolveWorkloadAsync(target *postTarget, agg *manifest.Ag
 	}
 }
 
-// onContainerStop is called by the NRI plugin when a container stops.
-// It writes the manifest to disk (if --profile-dir is set) and/or POSTs it
-// to the controller (if --controller-url is set and the pod has the
-// tracepod.io/profile=true annotation).
+// onContainerStop is called by the NRI plugin when a container stops. It runs
+// on the NRI hook goroutine, which containerd bounds to its plugin request
+// timeout (2s by default): on overrun containerd drops the plugin connection.
+// So it only claims the container, takes the final snapshot and queues the
+// delivery (manifest write and/or POST to the controller); it never waits on
+// the network.
 func (r *cgroupRouter) onContainerStop(containerID string, cgroupID uint64, pod container.PodMeta) {
 	r.mu.Lock()
 	agg, ok := r.aggs[cgroupID]
@@ -576,34 +599,51 @@ func (r *cgroupRouter) onContainerStop(containerID string, cgroupID uint64, pod 
 		target.pod = pod
 	}
 
-	r.flush(agg, target, true)
+	job, ok := r.captureFlush(agg, target, true)
+	if !ok {
+		return
+	}
+	if !r.flushes.tryEnqueue(job) {
+		fmt.Fprintf(os.Stderr, "sensor: WARNING: profile flush queue full (%d) — profile for container %s (%s/%s) dropped\n",
+			flushQueueSize, target.containerID, target.pod.Namespace, target.pod.Name)
+	}
 }
 
-// flush writes/POSTs a single container's profile. Shared by onContainerStop and
-// the SIGTERM flush path (flushAll). terminal reports whether the
-// container has actually stopped: only then is the observation window closed and
-// the file set complete. A non-terminal flush (the SIGTERM path) still POSTs —
-// partial data beats none — but it is labelled so consumers that treat "files
-// not opened" as evidence can refuse it.
-func (r *cgroupRouter) flush(agg *manifest.Aggregator, target *postTarget, terminal bool) {
-	// Serialise with any in-flight interim POST and bar further ones: the target
-	// has already left the router maps, so this flush is the last word.
-	target.postMu.Lock()
-	defer target.postMu.Unlock()
-	target.closed = true
-
+// captureFlush is the fast, synchronous half of a flush: it closes the target
+// to interim snapshots and takes the snapshot. It returns the slow half (manifest
+// write, waiting for the start-time workload lookup, POST) as a job, or false
+// when there is nothing to deliver. The caller must already have claimed the
+// container from the router maps, so this is the last word for it.
+func (r *cgroupRouter) captureFlush(agg *manifest.Aggregator, target *postTarget, terminal bool) (func(), bool) {
 	// Namespace scope, with the namespace known now (NRI may supply it only at
 	// stop): an out-of-scope container is neither written nor POSTed.
 	if ns := target.pod.Namespace; ns != "" && !r.scope.Allows(ns) {
+		target.snapMu.Lock()
+		target.closed = true
+		target.snapMu.Unlock()
 		fmt.Fprintf(os.Stderr, "sensor: container %s in namespace %q is out of scope — profile dropped\n",
 			target.containerID, ns)
-		return
+		return nil, false
 	}
 
+	target.snapMu.Lock()
+	target.closed = true
 	snap := agg.Snapshot()
 	if terminal {
 		snap = agg.SnapshotFinal()
 	}
+	target.snapMu.Unlock()
+
+	return func() { r.deliver(agg, target, snap) }, true
+}
+
+// deliver is the slow half of a flush: it writes the manifest (standalone mode)
+// and/or POSTs it to the controller. It holds target.postMu throughout, so it
+// waits for an interim POST already in flight and is always the last POST for
+// the container.
+func (r *cgroupRouter) deliver(agg *manifest.Aggregator, target *postTarget, snap manifest.Manifest) {
+	target.postMu.Lock()
+	defer target.postMu.Unlock()
 
 	// Standalone mode: write to profile directory.
 	if r.profileDir != "" {
@@ -673,7 +713,7 @@ func (r *cgroupRouter) flush(agg *manifest.Aggregator, target *postTarget, termi
 		fmt.Fprintf(os.Stderr, "sensor: pod %s/%s has no tracked workload owner (Deployment/StatefulSet) — skipping POST\n", target.pod.Namespace, target.pod.Name)
 		return
 	}
-	// Ensure the image ref is on the snapshot.
+	// The snapshot may predate the start-time resolve: put the image ref on it.
 	if imageRef != "" {
 		agg.SetImageRef(imageRef)
 		snap.ImageRef = imageRef // keep this snapshot: re-taking would drop the terminal flag
@@ -698,12 +738,20 @@ func (r *cgroupRouter) postSnapshot(ctx context.Context, target *postTarget, dep
 	return nil
 }
 
-// flushAll snapshots and POSTs/writes every currently-tracked container. It is
-// invoked on SIGTERM/SIGINT so a sensor restart, rollout, or node drain does not
-// silently drop the in-flight generation of every running container (OSS-5
-// secondary loss). Each container is claimed by deleting it from the maps under
-// the lock, so a concurrent onContainerStop cannot double-flush.
+// flushAll snapshots and POSTs/writes every currently-tracked container, then
+// waits for every queued delivery (including container stops queued before it)
+// for at most shutdownDrainTimeout. It is invoked on SIGTERM/SIGINT (and when
+// the runtime drops the NRI connection) so a sensor restart, rollout, or node
+// drain does not silently drop the in-flight generation of every running
+// container (OSS-5 secondary loss). Each container is claimed by deleting it
+// from the maps under the lock, so a concurrent onContainerStop cannot
+// double-flush.
 func (r *cgroupRouter) flushAll() {
+	r.flushAllWithin(shutdownDrainTimeout)
+}
+
+// flushAllWithin is flushAll with an explicit drain deadline.
+func (r *cgroupRouter) flushAllWithin(timeout time.Duration) {
 	r.mu.Lock()
 	pending := make([]struct {
 		agg    *manifest.Aggregator
@@ -742,13 +790,23 @@ func (r *cgroupRouter) flushAll() {
 	r.ctrToCgroup = make(map[string]uint64)
 	r.mu.Unlock()
 
-	if len(pending) == 0 {
-		return
+	if len(pending) > 0 {
+		fmt.Fprintf(os.Stderr, "sensor: flushing %d in-flight profile(s) on shutdown\n", len(pending))
 	}
-	fmt.Fprintf(os.Stderr, "sensor: flushing %d in-flight profile(s) on shutdown\n", len(pending))
+	// Capture every snapshot first (fast), then deliver them on the flush
+	// workers alongside any container stops still queued, and wait for the lot.
+	deadline := time.Now().Add(timeout)
 	for _, p := range pending {
-		r.flush(p.agg, p.target, false)
+		job, ok := r.captureFlush(p.agg, p.target, false)
+		if !ok {
+			continue
+		}
+		if !r.flushes.enqueue(job, deadline) {
+			fmt.Fprintf(os.Stderr, "sensor: WARNING: shutdown flush for container %s not queued before the deadline — profile lost\n",
+				p.target.containerID)
+		}
 	}
+	r.flushes.drain(time.Until(deadline))
 }
 
 // handle is called by the ring buffer consumer for every decoded event.

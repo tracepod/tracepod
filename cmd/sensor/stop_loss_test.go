@@ -94,6 +94,7 @@ func TestStopLoss_StartResolveSurvivesGC(t *testing.T) {
 	res.setFailing(true)
 
 	r.onContainerStop("ctr-abc0000000000000000000000000000000000000000000000000000000000", 42, container.PodMeta{Namespace: "ns1", Name: "web-xyz"})
+	waitFlushed(t, r)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -158,6 +159,7 @@ func TestStopLoss_FlushAllClaimsExactlyOnce(t *testing.T) {
 	r.flushAll()
 	// A stop that arrives after flush already claimed the container is a no-op.
 	r.onContainerStop("ctr-x00000000000000000000000000000000000000000000000000000000000", 9, container.PodMeta{Namespace: "ns3", Name: "web-x"})
+	waitFlushed(t, r)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -181,6 +183,7 @@ func TestStopLoss_NoTrackedOwnerSkips(t *testing.T) {
 	waitStartResolve(t, r, 3)
 	res.setFailing(true) // must NOT be consulted at stop; decision was cached.
 	r.onContainerStop("ctr-d00000000000000000000000000000000000000000000000000000000000", 3, container.PodMeta{Namespace: "ns4", Name: "daemon-1"})
+	waitFlushed(t, r)
 
 	mu.Lock()
 	defer mu.Unlock()
