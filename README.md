@@ -100,7 +100,7 @@ Verify:
 
 ```bash
 # Sensor DaemonSet image (used by Helm chart) — pin to a release tag
-docker pull ghcr.io/tracepod/tracepod-sensor:v0.2.16
+docker pull ghcr.io/tracepod/tracepod-sensor:v0.2.17
 ```
 
 ### From goreleaser releases
@@ -143,7 +143,7 @@ CGO_ENABLED=0 go build ./cmd/harden/
 #      kubectl debug node/<name> -it --image=ubuntu:24.04 -- bash
 #      # then, inside the debug pod:
 #      apt-get update -qq && apt-get install -y -qq curl socat
-#      curl -fsSLO https://raw.githubusercontent.com/tracepod/tracepod/v0.2.16/hack/discovery-probe.sh
+#      curl -fsSLO https://raw.githubusercontent.com/tracepod/tracepod/v0.2.17/hack/discovery-probe.sh
 #      HOST_ROOT=/host bash discovery-probe.sh
 #
 #   exit 0  NRI reachable — the sensor will work
@@ -234,7 +234,7 @@ The sensor can run directly on a Linux host and profile containers started via `
 ./hack/discovery-probe.sh
 #
 #    Or, if you don't have the repo checked out on this host:
-#      curl -fsSLO https://raw.githubusercontent.com/tracepod/tracepod/v0.2.16/hack/discovery-probe.sh
+#      curl -fsSLO https://raw.githubusercontent.com/tracepod/tracepod/v0.2.17/hack/discovery-probe.sh
 #      bash discovery-probe.sh
 #
 #   exit 0  NRI reachable — the sensor will work
@@ -621,7 +621,7 @@ own kernel build, on each of EKS's three shipping kernels:
 
 ```bash
 limactl start --tty=false --name=al2023-e2e infra/lima/al2023-e2e.yaml
-hack/e2e/run-e2e-al2023.sh --kernel 6.1 --ref v0.2.16   # kernel switch is manual — see below
+hack/e2e/run-e2e-al2023.sh --kernel 6.1 --ref v0.2.17   # kernel switch is manual — see below
 limactl stop al2023-e2e   # leaves the VM in place for reuse
 ```
 
