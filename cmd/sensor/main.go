@@ -611,6 +611,7 @@ func (r *cgroupRouter) resolveImageDigestAsync(ir sensor.ContainerImageResolver,
 	if target.resolveDone != nil {
 		<-target.resolveDone // bounded: its context times out at 10s
 	}
+	reads := 0
 	for _, d := range delays {
 		if target.digestKnown.Load() || target.isClosed() {
 			return
@@ -622,12 +623,28 @@ func (r *cgroupRouter) resolveImageDigestAsync(ir sensor.ContainerImageResolver,
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		imageID, err := ir.ContainerImageID(ctx, target.pod.Namespace, target.pod.Name, target.containerID)
 		cancel()
+		reads++
 		if err != nil || imageID == "" {
 			continue
 		}
-		r.recordPodImageID(agg, target, imageID)
+		if r.recordPodImageID(agg, target, imageID) {
+			fmt.Fprintf(os.Stderr, "sensor: image digest container=%s from pod status after %d extra read(s)\n",
+				shortID(target.containerID), reads)
+		}
 		return
 	}
+	if reads > 0 {
+		fmt.Fprintf(os.Stderr, "sensor: image digest container=%s not reported by the pod status after %d read(s)\n",
+			shortID(target.containerID), reads)
+	}
+}
+
+// shortID is the 12-character form of a container id used in log lines.
+func shortID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
 }
 
 // resolveWorkloadAsync resolves the owning workload for a just-started container
@@ -648,8 +665,8 @@ func (r *cgroupRouter) resolveWorkloadAsync(target *postTarget, agg *manifest.Ag
 		dep, imageRef, err = r.resolver.ResolveWorkload(ctx, pod.Namespace, pod.Name)
 	}
 	cancel()
-	if imageID != "" {
-		r.recordPodImageID(agg, target, imageID)
+	if imageID != "" && r.recordPodImageID(agg, target, imageID) {
+		fmt.Fprintf(os.Stderr, "sensor: image digest container=%s from the start-time pod read\n", shortID(target.containerID))
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sensor: start-time workload resolve for %s/%s failed (%v) — will retry at stop\n",
