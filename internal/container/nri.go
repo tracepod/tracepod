@@ -41,6 +41,27 @@ type StartInfo struct {
 	// ReplicaSet) reliably exist, so the stop path can POST without a live K8s
 	// lookup that races pod/RS garbage collection (OSS-5). Empty in non-K8s runs.
 	Pod PodMeta
+	// ImageDigest and ImageDigestKind identify the image this start runs, from
+	// the NRI container image (schema v6). Empty when the runtime does not
+	// report it (older runtimes, restored containers) or reports a malformed
+	// digest; the caller may then learn it later from the pod status.
+	ImageDigest     string
+	ImageDigestKind manifest.ImageDigestKind
+}
+
+// imageDigestFromNRI returns the image digest the runtime reports for ctr:
+// the image's registry digest (index or manifest) when set, else its config
+// digest. Runtimes that predate the NRI image field report nothing, and so
+// does a malformed digest.
+func imageDigestFromNRI(ctr *api.Container) (string, manifest.ImageDigestKind) {
+	img := ctr.GetImage()
+	if d, ok := manifest.NormalizeImageDigest(img.GetDigest()); ok {
+		return d, manifest.ImageDigestIndexOrManifest
+	}
+	if d, ok := manifest.NormalizeImageDigest(img.GetConfigDigest()); ok {
+		return d, manifest.ImageDigestConfig
+	}
+	return "", ""
 }
 
 // PodMeta contains the Kubernetes pod metadata available from the NRI PodSandbox
@@ -300,6 +321,7 @@ func (p *Plugin) adopt(ctr *api.Container, cgPath string, alreadyRunning bool, p
 	p.mu.Unlock()
 
 	attachTime := time.Now().UTC()
+	imgDigest, imgKind := imageDigestFromNRI(ctr)
 
 	// Register the aggregator (onStart) BEFORE allowlisting the cgroup. The
 	// kprobes start emitting for this cgroup the instant AllowCgroup returns; if
@@ -317,6 +339,8 @@ func (p *Plugin) adopt(ctr *api.Container, cgPath string, alreadyRunning bool, p
 			ProcessAlreadyRunning: alreadyRunning,
 			AdoptionMode:          mode,
 			Pod:                   pod,
+			ImageDigest:           imgDigest,
+			ImageDigestKind:       imgKind,
 		})
 	}
 

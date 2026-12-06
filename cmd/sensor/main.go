@@ -90,6 +90,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -515,6 +516,10 @@ func (r *cgroupRouter) onContainerStart(info container.StartInfo) {
 	agg := manifest.NewAggregator(info.ContainerID, "")
 	agg.RecordAttach(info.AttachTime, info.ProcessAlreadyRunning)
 	agg.RecordAdoptionMode(info.AdoptionMode)
+	// Schema v6: the image this start runs. The runtime's NRI image is exact
+	// and available now; without it, learn it from the pod status below.
+	haveDigest := info.ImageDigest != "" &&
+		agg.SetStartImageDigest(info.ContainerID, info.ImageDigest, info.ImageDigestKind)
 	// Capture the event-loss baseline at window start so the profile reports loss
 	// during THIS window (schema v3). The router is the process-wide LossReader.
 	agg.SetLossReader(r)
@@ -540,6 +545,49 @@ func (r *cgroupRouter) onContainerStart(info container.StartInfo) {
 	if r.controllerURL != "" && r.resolver != nil && info.Pod.Namespace != "" {
 		target.resolveDone = make(chan struct{})
 		go r.resolveWorkloadAsync(target, agg, info.Pod)
+	}
+	if !haveDigest && info.Pod.Namespace != "" && info.Pod.Name != "" {
+		if ir, ok := r.resolver.(sensor.ContainerImageResolver); ok {
+			go r.resolveImageDigestAsync(ir, agg, info.ContainerID, info.Pod)
+		}
+	}
+}
+
+// imageDigestPollDelays is the back-off between pod status reads while
+// waiting for the kubelet to report a new container's imageID (about a minute
+// in all). A variable so tests can shorten it.
+var imageDigestPollDelays = []time.Duration{
+	time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second,
+	15 * time.Second, 15 * time.Second, 15 * time.Second,
+}
+
+// resolveImageDigestAsync records the image digest of a container start from
+// its pod status (containerStatuses[].imageID) when the runtime did not report
+// it over NRI. The kubelet fills the status shortly after the container
+// starts, so it polls with back-off and gives up quietly: the start record
+// then carries no digest. Snapshots taken before it resolves carry none
+// either.
+func (r *cgroupRouter) resolveImageDigestAsync(ir sensor.ContainerImageResolver, agg *manifest.Aggregator, containerID string, pod container.PodMeta) {
+	for _, d := range imageDigestPollDelays {
+		time.Sleep(d)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		imageID, err := ir.ContainerImageID(ctx, pod.Namespace, pod.Name, containerID)
+		cancel()
+		if err != nil || imageID == "" {
+			continue
+		}
+		kind := manifest.ImageDigestIndexOrManifest
+		if !strings.Contains(imageID, "@") {
+			// A bare digest is the runtime's image ID (the config digest),
+			// reported when the image has no registry digest (e.g. an image
+			// loaded into the node rather than pulled).
+			kind = manifest.ImageDigestConfig
+		}
+		if !agg.SetStartImageDigest(containerID, imageID, kind) && r.verbose {
+			fmt.Fprintf(os.Stderr, "sensor: pod %s/%s container %s imageID %q not recorded\n",
+				pod.Namespace, pod.Name, containerID, imageID)
+		}
+		return
 	}
 }
 

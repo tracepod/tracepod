@@ -27,17 +27,23 @@ import "time"
 //     check, emitted only when the sensor runs with --trace-stat) and the
 //     "inferred-runtime" observation source (build-time runtime companion
 //     rules). Both are additive enum values; no v3 field semantics changed.
-//   - v5 (current, integer 5): adds Coverage.AdoptionMode (how the sensor came
+//   - v5 (integer 5): adds Coverage.AdoptionMode (how the sensor came
 //     to watch this container) and Manifest.ProfileTerminal (whether the window
 //     closed because the container stopped, or was cut short). Both exist so a
 //     consumer can tell a COMPLETE observation window from a TRUNCATED one.
 //     That distinction cannot be derived from timestamps: a truncated window
 //     yields *fewer* file observations, so it reads as cleaner than a complete
 //     one rather than obviously broken. No v4 field semantics changed.
+//   - v6 (current, integer 6): adds the optional image_digest and
+//     image_digest_kind fields to each container_starts record: the digest of
+//     the image that container start ran, as the runtime resolved it. A tag can
+//     move between starts, so the image_ref alone cannot say which image ran.
+//     Both fields are omitted when the sensor could not learn the digest;
+//     consumers treat a missing value as unknown. No v5 field semantics changed.
 //
 // Consumers MUST treat any profile lacking an integer schema_version (i.e. the
 // legacy string "1" form, or no field at all) as a legacy v1 profile.
-const SchemaVersion = 5
+const SchemaVersion = 6
 
 // AdoptionMode records how the sensor came to watch a container. It is the
 // provenance of the observation window, and it is what lets a consumer decide
@@ -186,9 +192,19 @@ type FileEntry struct {
 // StartContainer hook — it does not infer or judge. A start the sensor missed
 // (e.g. a container that was already running before the sensor attached) does
 // not appear here; that gap is surfaced instead by Coverage.ProcessStartObserved.
+//
+// ImageDigest (v6) identifies the image this start ran, as the runtime
+// resolved it, so a consumer can tell which image ran even when the workload
+// was deployed by a mutable tag and the pod is long gone. It is recorded from
+// the NRI container image (container runtimes that report it, such as
+// containerd 2.4+), else from the pod's containerStatuses[].imageID for this
+// container id (DaemonSet mode only). Empty when neither was available before
+// the snapshot; ImageDigestKind is then empty too.
 type StartEvent struct {
-	ContainerID string    `json:"container_id"`
-	Timestamp   time.Time `json:"timestamp"`
+	ContainerID     string          `json:"container_id"`
+	Timestamp       time.Time       `json:"timestamp"`
+	ImageDigest     string          `json:"image_digest,omitempty"`
+	ImageDigestKind ImageDigestKind `json:"image_digest_kind,omitempty"`
 }
 
 // Coverage carries the per-container coverage markers a downstream coverage

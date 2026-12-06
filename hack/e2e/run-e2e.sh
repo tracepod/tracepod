@@ -283,10 +283,10 @@ fi
 # by_stage), and nothing listed not_instrumented. A nonzero total here would be a
 # real regression in drain throughput, not a flaky test.
 if command -v jq >/dev/null 2>&1; then
-  info "Phase 5b: asserting schema v5 shape on ${MANIFEST}"
+  info "Phase 5b: asserting schema v6 shape on ${MANIFEST}"
   VER=$(jq -r '.schema_version' "$MANIFEST")
-  if [ "$VER" != "5" ]; then
-    fail "schema_version=${VER}, want integer 5"; exit 1
+  if [ "$VER" != "6" ]; then
+    fail "schema_version=${VER}, want integer 6"; exit 1
   fi
 
   # v5: adoption provenance. This run stops the container via NRI StopContainer,
@@ -319,6 +319,24 @@ if command -v jq >/dev/null 2>&1; then
   fi
   info "container_starts entries: ${STARTS}"
 
+  # v6: the start's image digest. This run is standalone (no pod status
+  # lookup), so it is present only when the runtime reports the image over NRI
+  # (containerd 2.4+). When present it must be well-formed and carry its kind.
+  SD=$(jq -r '.container_starts[0].image_digest // ""' "$MANIFEST")
+  SK=$(jq -r '.container_starts[0].image_digest_kind // ""' "$MANIFEST")
+  if [ -n "$SD" ] || [ -n "$SK" ]; then
+    if ! printf '%s' "$SD" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+      fail "container_starts[0].image_digest=${SD} is not a sha256 digest"; exit 1
+    fi
+    case "$SK" in
+      index-or-manifest|config) ;;
+      *) fail "container_starts[0].image_digest_kind=${SK}, want index-or-manifest or config"; exit 1 ;;
+    esac
+    info "container_starts[0].image_digest=${SD} (${SK})"
+  else
+    info "container_starts[0].image_digest absent (runtime does not report the NRI image)"
+  fi
+
   # event_loss (v3): present, true zero, fully instrumented.
   LOSS_TOTAL=$(jq -r '.event_loss.total' "$MANIFEST")
   if [ "${LOSS_TOTAL}" != "0" ]; then
@@ -342,7 +360,7 @@ if command -v jq >/dev/null 2>&1; then
   STAGES=$(jq -r '.event_loss.by_stage | keys | length' "$MANIFEST")
   info "event_loss.total=${LOSS_TOTAL} across ${STAGES} hard stage(s); tolerated.path_read_failed=${PR}"
 else
-  warn "jq not found — skipping schema v5 shape assertions"
+  warn "jq not found — skipping schema v6 shape assertions"
 fi
 
 # ── Phase 6: harden build ──────────────────────────────────────────────────────

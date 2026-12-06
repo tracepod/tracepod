@@ -135,6 +135,31 @@ func (a *Aggregator) RecordStart(containerID string, t time.Time) {
 	a.mu.Unlock()
 }
 
+// SetStartImageDigest records the image digest a witnessed start ran (schema
+// v6) on every start record of containerID that has none yet; a digest already
+// recorded is never replaced. It may be called at any time after the start,
+// because the digest can arrive late (see StartEvent.ImageDigest): snapshots
+// taken before it carry no digest. The digest is normalised with
+// NormalizeImageDigest; a malformed digest or an unknown kind records nothing.
+// It reports whether a record was updated.
+func (a *Aggregator) SetStartImageDigest(containerID, digest string, kind ImageDigestKind) bool {
+	d, ok := NormalizeImageDigest(digest)
+	if !ok || !kind.Valid() {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	updated := false
+	for i := range a.starts {
+		if a.starts[i].ContainerID == containerID && a.starts[i].ImageDigest == "" {
+			a.starts[i].ImageDigest = d
+			a.starts[i].ImageDigestKind = kind
+			updated = true
+		}
+	}
+	return updated
+}
+
 // SetImageRef stores the OCI image reference for this container profile.
 // Called at StopContainer time once the image ref is available from K8s metadata.
 // Safe to call concurrently with RecordFile and Snapshot.

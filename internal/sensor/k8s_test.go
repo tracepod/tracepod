@@ -222,3 +222,51 @@ func TestWorkloadResolver_BackwardCompatAlias(t *testing.T) {
 		t.Errorf("want %q, got %q", "my-deploy", dep)
 	}
 }
+
+func TestImageIDForContainer(t *testing.T) {
+	pod := &corev1.Pod{Status: corev1.PodStatus{
+		ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "sidecar", ContainerID: "containerd://aaa", ImageID: "docker.io/library/envoy@sha256:1111"},
+			{Name: "app", ContainerID: "containerd://bbb", ImageID: "docker.io/library/nginx@sha256:2222"},
+		},
+		InitContainerStatuses: []corev1.ContainerStatus{
+			{Name: "init", ContainerID: "containerd://ccc", ImageID: "sha256:3333"},
+		},
+		EphemeralContainerStatuses: []corev1.ContainerStatus{
+			{Name: "debug", ContainerID: "containerd://ddd", ImageID: "busybox@sha256:4444"},
+		},
+	}}
+	cases := map[string]string{
+		"bbb": "docker.io/library/nginx@sha256:2222",
+		"aaa": "docker.io/library/envoy@sha256:1111",
+		"ccc": "sha256:3333",
+		"ddd": "busybox@sha256:4444",
+		"zzz": "", // not reported yet
+		"":    "",
+		"bb":  "", // no prefix match
+	}
+	for id, want := range cases {
+		if got := ImageIDForContainer(pod, id); got != want {
+			t.Errorf("ImageIDForContainer(%q) = %q, want %q", id, got, want)
+		}
+	}
+	if got := ImageIDForContainer(nil, "bbb"); got != "" {
+		t.Errorf("nil pod: got %q", got)
+	}
+}
+
+func TestK8sResolver_ContainerImageID(t *testing.T) {
+	pod := makePod("prod", "web-1", "web-rs")
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "app", ContainerID: "containerd://abc", ImageID: "docker.io/library/nginx@sha256:2222"},
+	}
+	r := newResolver(pod)
+	got, err := r.ContainerImageID(context.Background(), "prod", "web-1", "abc")
+	if err != nil || got != "docker.io/library/nginx@sha256:2222" {
+		t.Errorf("ContainerImageID = (%q, %v)", got, err)
+	}
+	if _, err := r.ContainerImageID(context.Background(), "prod", "gone", "abc"); err == nil {
+		t.Error("missing pod must return an error")
+	}
+	var _ ContainerImageResolver = r
+}

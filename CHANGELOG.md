@@ -6,6 +6,27 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Profile schema v6: each `container_starts` record can carry
+  `image_digest` and `image_digest_kind`, the digest of the image that
+  container start ran. The top-level `image_ref` is what the workload asked
+  for, often a mutable tag, so it could not say which image a past start ran
+  once the tag had moved or the pod was gone. The sensor takes the digest from
+  the NRI container image when the runtime reports it (containerd 2.4 and
+  later), else, in DaemonSet mode, from the pod's
+  `containerStatuses[].imageID` for that container id. `image_digest_kind` is
+  `index-or-manifest` (the registry digest the reference resolved to: an index
+  for a multi-platform image) or `config` (the image config digest, when the
+  image has no registry digest). Both fields are optional and omitted when
+  unknown: consumers that ignore unknown fields are unaffected, and a missing
+  value means unknown. See `docs/profile-schema/README.md`.
+
+### Changed
+
+- `github.com/containerd/nri` is now v0.12.5 (from v0.8.0), a
+  release whose container API carries the image (v0.12.1 added it).
+
 ## [0.2.17] - 2026-12-05
 
 ### Fixed
