@@ -405,6 +405,10 @@ type postTarget struct {
 	// live fallback is the path that races pod/ReplicaSet GC).
 	resolveDone chan struct{}
 
+	// digestKnown is set once the start's image digest (schema v6) is recorded
+	// on the aggregator, so the pod status poll stops.
+	digestKnown atomic.Bool
+
 	// postMu serialises every POST for this container (interim and terminal), so
 	// snapshots reach the controller in increasing profile_end order and the
 	// final flush is always the last one sent. It can be held for a whole POST,
@@ -542,15 +546,49 @@ func (r *cgroupRouter) onContainerStart(info container.StartInfo) {
 	// Resolve the owning workload off the NRI hook goroutine (see doc comment). A
 	// failure is non-fatal: target.resolved stays false and the stop path retries
 	// with a best-effort live lookup (which only then races GC).
+	target.digestKnown.Store(haveDigest)
 	if r.controllerURL != "" && r.resolver != nil && info.Pod.Namespace != "" {
 		target.resolveDone = make(chan struct{})
 		go r.resolveWorkloadAsync(target, agg, info.Pod)
 	}
+	// Without an NRI digest, poll the pod status. The poll waits for the
+	// start-time resolve first: that pod read usually carries the imageID
+	// already (always for a container adopted while running), and the two
+	// must not compete for the API client's rate limit.
 	if !haveDigest && info.Pod.Namespace != "" && info.Pod.Name != "" {
 		if ir, ok := r.resolver.(sensor.ContainerImageResolver); ok {
-			go r.resolveImageDigestAsync(ir, agg, info.ContainerID, info.Pod)
+			go r.resolveImageDigestAsync(ir, agg, target, imageDigestPollDelays)
 		}
 	}
+}
+
+// isClosed reports whether the target was flushed for the last time (the
+// container stopped or the sensor is shutting down).
+func (t *postTarget) isClosed() bool {
+	t.snapMu.Lock()
+	defer t.snapMu.Unlock()
+	return t.closed
+}
+
+// recordPodImageID records a pod status imageID as the start's image digest
+// and reports whether it was recorded. A repo@sha256 value is the registry
+// digest the reference resolved to; a bare digest is the runtime's image ID
+// (the config digest), reported when the image has no registry digest (e.g.
+// an image loaded into the node rather than pulled).
+func (r *cgroupRouter) recordPodImageID(agg *manifest.Aggregator, target *postTarget, imageID string) bool {
+	kind := manifest.ImageDigestIndexOrManifest
+	if !strings.Contains(imageID, "@") {
+		kind = manifest.ImageDigestConfig
+	}
+	if !agg.SetStartImageDigest(target.containerID, imageID, kind) {
+		if r.verbose {
+			fmt.Fprintf(os.Stderr, "sensor: pod %s/%s container %s imageID %q not recorded\n",
+				target.pod.Namespace, target.pod.Name, target.containerID, imageID)
+		}
+		return false
+	}
+	target.digestKnown.Store(true)
+	return true
 }
 
 // imageDigestPollDelays is the back-off between pod status reads while
@@ -565,28 +603,29 @@ var imageDigestPollDelays = []time.Duration{
 // its pod status (containerStatuses[].imageID) when the runtime did not report
 // it over NRI. The kubelet fills the status shortly after the container
 // starts, so it polls with back-off and gives up quietly: the start record
-// then carries no digest. Snapshots taken before it resolves carry none
-// either.
-func (r *cgroupRouter) resolveImageDigestAsync(ir sensor.ContainerImageResolver, agg *manifest.Aggregator, containerID string, pod container.PodMeta) {
-	for _, d := range imageDigestPollDelays {
+// then carries no digest, and so do snapshots taken before it resolves. It
+// stops as soon as the digest is known (e.g. from the start-time resolve), the
+// container has stopped, or the status reports an imageID (even a malformed
+// one, which is not recorded).
+func (r *cgroupRouter) resolveImageDigestAsync(ir sensor.ContainerImageResolver, agg *manifest.Aggregator, target *postTarget, delays []time.Duration) {
+	if target.resolveDone != nil {
+		<-target.resolveDone // bounded: its context times out at 10s
+	}
+	for _, d := range delays {
+		if target.digestKnown.Load() || target.isClosed() {
+			return
+		}
 		time.Sleep(d)
+		if target.isClosed() {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		imageID, err := ir.ContainerImageID(ctx, pod.Namespace, pod.Name, containerID)
+		imageID, err := ir.ContainerImageID(ctx, target.pod.Namespace, target.pod.Name, target.containerID)
 		cancel()
 		if err != nil || imageID == "" {
 			continue
 		}
-		kind := manifest.ImageDigestIndexOrManifest
-		if !strings.Contains(imageID, "@") {
-			// A bare digest is the runtime's image ID (the config digest),
-			// reported when the image has no registry digest (e.g. an image
-			// loaded into the node rather than pulled).
-			kind = manifest.ImageDigestConfig
-		}
-		if !agg.SetStartImageDigest(containerID, imageID, kind) && r.verbose {
-			fmt.Fprintf(os.Stderr, "sensor: pod %s/%s container %s imageID %q not recorded\n",
-				pod.Namespace, pod.Name, containerID, imageID)
-		}
+		r.recordPodImageID(agg, target, imageID)
 		return
 	}
 }
@@ -600,8 +639,18 @@ func (r *cgroupRouter) resolveWorkloadAsync(target *postTarget, agg *manifest.Ag
 	defer close(target.resolveDone)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	dep, imageRef, err := r.resolver.ResolveWorkload(ctx, pod.Namespace, pod.Name)
+	var dep, imageRef, imageID string
+	var err error
+	if wir, ok := r.resolver.(sensor.WorkloadImageResolver); ok && !target.digestKnown.Load() {
+		// One pod read for both: the workload and (schema v6) the imageID.
+		dep, imageRef, imageID, err = wir.ResolveWorkloadImage(ctx, pod.Namespace, pod.Name, target.containerID)
+	} else {
+		dep, imageRef, err = r.resolver.ResolveWorkload(ctx, pod.Namespace, pod.Name)
+	}
 	cancel()
+	if imageID != "" {
+		r.recordPodImageID(agg, target, imageID)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sensor: start-time workload resolve for %s/%s failed (%v) — will retry at stop\n",
 			pod.Namespace, pod.Name, err)

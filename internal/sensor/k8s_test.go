@@ -270,3 +270,22 @@ func TestK8sResolver_ContainerImageID(t *testing.T) {
 	}
 	var _ ContainerImageResolver = r
 }
+
+func TestK8sResolver_ResolveWorkloadImage(t *testing.T) {
+	pod := makePod("prod", "web-1", "web-rs")
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "app", ContainerID: "containerd://abc", ImageID: "docker.io/library/nginx@sha256:2222"},
+	}
+	rs := appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "web-rs",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "web"}}}}
+	r := newResolver(pod, rs)
+	dep, _, imageID, err := r.ResolveWorkloadImage(context.Background(), "prod", "web-1", "abc")
+	if err != nil || dep != "web" || imageID != "docker.io/library/nginx@sha256:2222" {
+		t.Errorf("ResolveWorkloadImage = (%q, %q, %v)", dep, imageID, err)
+	}
+	_, _, imageID, _ = r.ResolveWorkloadImage(context.Background(), "prod", "web-1", "other")
+	if imageID != "" {
+		t.Errorf("unlisted container: imageID %q", imageID)
+	}
+	var _ WorkloadImageResolver = r
+}

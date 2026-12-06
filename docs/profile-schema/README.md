@@ -197,8 +197,11 @@ Sources, in order:
    later). Its registry digest gives `index-or-manifest`; without one, its
    config digest gives `config`. Known at the start, so every snapshot carries it.
 2. Otherwise, in DaemonSet mode (`--controller-url`), the pod's
-   `status.containerStatuses[].imageID` for this container id, read with
-   back-off for about a minute after the start. A `repo@sha256:…` value gives
+   `status.containerStatuses[].imageID` for this container id. It is taken
+   from the pod read the sensor already makes at the start to find the owning
+   workload; when the kubelet has not reported the container by then, the
+   status is read again with back-off for about a minute, until the container
+   stops. A `repo@sha256:…` value gives
    `index-or-manifest`; a bare `sha256:…` value is the runtime's image ID and
    gives `config`. Snapshots taken before the kubelet reports the container
    carry no digest, and neither does a container that stops before it does.

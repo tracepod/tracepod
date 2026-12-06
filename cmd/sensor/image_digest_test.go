@@ -22,6 +22,19 @@ type imageResolver struct {
 	pending int
 	imageID string
 	lookups int
+
+	// startImageID is what the start-time resolve (ResolveWorkloadImage)
+	// reports for the container; resolves counts those calls.
+	startImageID string
+	resolves     int
+}
+
+func (f *imageResolver) ResolveWorkloadImage(ctx context.Context, ns, pod, _ string) (string, string, string, error) {
+	dep, ref, err := f.ResolveWorkload(ctx, ns, pod)
+	f.imu.Lock()
+	defer f.imu.Unlock()
+	f.resolves++
+	return dep, ref, f.startImageID, err
 }
 
 func (f *imageResolver) ContainerImageID(_ context.Context, _, _, _ string) (string, error) {
@@ -166,5 +179,76 @@ func TestImageDigest_NoPodNoResolver(t *testing.T) {
 	}
 	if s := startDigest(r2, 2); s.ImageDigest != "" {
 		t.Errorf("standalone start = %+v, want no digest", s)
+	}
+}
+
+// The start-time resolve's pod read already lists the container: the digest
+// comes from it and the status is never polled.
+func TestImageDigest_FromStartResolve(t *testing.T) {
+	fastDigestPolls(t)
+	res := &imageResolver{fakeResolver: fakeResolver{dep: "web"},
+		startImageID: "docker.io/library/nginx@sha256:" + strings.Repeat("d", 64),
+		imageID:      "sha256:" + strings.Repeat("e", 64)}
+	r := newRouter(nil, "", "http://127.0.0.1:1", "n", res, false)
+	r.onContainerStart(container.StartInfo{
+		ContainerID: "ctr-resolve-000000", CgroupID: 1,
+		Pod: container.PodMeta{Namespace: "ns", Name: "web-1"},
+	})
+	s := waitDigest(t, r, 1)
+	if s.ImageDigest != "sha256:"+strings.Repeat("d", 64) || s.ImageDigestKind != manifest.ImageDigestIndexOrManifest {
+		t.Errorf("start = %+v, want the start-resolve digest", s)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := res.lookupCount(); n != 0 {
+		t.Errorf("status polled %d times although the start resolve reported the imageID", n)
+	}
+}
+
+// The start-time resolve's pod read does not list the container yet: the poll
+// starts after it and records the digest.
+func TestImageDigest_PollsAfterStartResolve(t *testing.T) {
+	fastDigestPolls(t)
+	res := &imageResolver{fakeResolver: fakeResolver{dep: "web"}, pending: 1,
+		imageID: "sha256:" + strings.Repeat("e", 64)}
+	r := newRouter(nil, "", "http://127.0.0.1:1", "n", res, false)
+	r.onContainerStart(container.StartInfo{
+		ContainerID: "ctr-resolve-000001", CgroupID: 1,
+		Pod: container.PodMeta{Namespace: "ns", Name: "web-1"},
+	})
+	s := waitDigest(t, r, 1)
+	if s.ImageDigestKind != manifest.ImageDigestConfig {
+		t.Errorf("start = %+v, want config digest from the poll", s)
+	}
+	res.imu.Lock()
+	resolves, lookups := res.resolves, res.lookups
+	res.imu.Unlock()
+	if resolves != 1 || lookups != 2 {
+		t.Errorf("resolves=%d lookups=%d, want 1 and 2", resolves, lookups)
+	}
+}
+
+// A stopped container is no longer polled.
+func TestImageDigest_StopsWhenContainerStops(t *testing.T) {
+	old := imageDigestPollDelays
+	imageDigestPollDelays = []time.Duration{time.Millisecond, 20 * time.Millisecond, 20 * time.Millisecond, 20 * time.Millisecond, 20 * time.Millisecond}
+	t.Cleanup(func() { imageDigestPollDelays = old })
+
+	res := &imageResolver{pending: 1 << 30}
+	r := newRouter(nil, "", "", "n", res, false)
+	pod := container.PodMeta{Namespace: "ns", Name: "web-1"}
+	r.onContainerStart(container.StartInfo{ContainerID: "ctr-stop-000000000", CgroupID: 1, Pod: pod})
+	deadline := time.Now().Add(5 * time.Second)
+	for res.lookupCount() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	r.onContainerStop("ctr-stop-000000000", 1, pod)
+	r.flushes.waitIdle(5 * time.Second)
+	n := res.lookupCount()
+	time.Sleep(150 * time.Millisecond)
+	if got := res.lookupCount(); got > n+1 {
+		t.Errorf("lookups went from %d to %d after the container stopped", n, got)
+	}
+	if got := res.lookupCount(); got >= len(imageDigestPollDelays) {
+		t.Errorf("lookups = %d, the poll ran to completion after the stop", got)
 	}
 }

@@ -59,6 +59,25 @@ func (r *k8sResolver) ResolveWorkload(ctx context.Context, namespace, podName st
 	if err != nil {
 		return "", "", fmt.Errorf("get pod %s/%s: %w", namespace, podName, err)
 	}
+	return r.workloadForPod(ctx, pod)
+}
+
+// ResolveWorkloadImage implements WorkloadImageResolver: ResolveWorkload plus
+// the imageID the same pod read reports for containerID ("" when not yet).
+func (r *k8sResolver) ResolveWorkloadImage(ctx context.Context, namespace, podName, containerID string) (string, string, string, error) {
+	pod, err := r.client.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
+	if err != nil {
+		return "", "", "", fmt.Errorf("get pod %s/%s: %w", namespace, podName, err)
+	}
+	imageID := ImageIDForContainer(pod, containerID)
+	dep, imageRef, err := r.workloadForPod(ctx, pod)
+	return dep, imageRef, imageID, err
+}
+
+// workloadForPod resolves the owning workload and first-container image ref
+// of an already-fetched pod.
+func (r *k8sResolver) workloadForPod(ctx context.Context, pod *corev1.Pod) (string, string, error) {
+	namespace := pod.Namespace
 
 	// Best-effort image ref: prefer Status (actual running image incl. digest)
 	// then fall back to Spec (declared image).
@@ -100,6 +119,14 @@ func (r *k8sResolver) ResolveWorkload(ctx context.Context, namespace, podName st
 // ResolveDeployment is a backward-compat alias for ResolveWorkload.
 func (r *k8sResolver) ResolveDeployment(ctx context.Context, namespace, podName string) (string, string, error) {
 	return r.ResolveWorkload(ctx, namespace, podName)
+}
+
+// WorkloadImageResolver is a WorkloadResolver that also returns, from the
+// same pod read, the imageID the pod status reports for one container (see
+// ContainerImageResolver). The start-time resolve uses it so learning the
+// image digest usually costs no extra API call.
+type WorkloadImageResolver interface {
+	ResolveWorkloadImage(ctx context.Context, namespace, podName, containerID string) (workloadName, imageRef, imageID string, err error)
 }
 
 // ContainerImageResolver looks up the image a running container uses, from
