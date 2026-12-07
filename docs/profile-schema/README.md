@@ -14,7 +14,8 @@ This directory holds the formal JSON Schema for each published version:
 | [`v2.schema.json`](v2.schema.json) | 2 | legacy (retained) | integer `2` |
 | [`v3.schema.json`](v3.schema.json) | 3 | legacy (retained; revised in place 2026-06-11, see note) | integer `3` |
 | [`v4.schema.json`](v4.schema.json) | 4 | legacy (retained) | integer `4` |
-| [`v5.schema.json`](v5.schema.json) | 5 | **current** | integer `5` |
+| [`v5.schema.json`](v5.schema.json) | 5 | legacy (retained) | integer `5` |
+| [`v6.schema.json`](v6.schema.json) | 6 | **current** | integer `6` |
 
 > **v4 (2026-07-06).** Adds the `s` access mode — stat-family existence checks
 > captured by the `vfs_fstatat` kprobe, emitted only when the sensor runs with
@@ -43,6 +44,16 @@ This directory holds the formal JSON Schema for each published version:
 > Both fields are additive; no v4 field semantics changed. Absent values are
 > untrusted by policy: a missing `adoption_mode` is treated as *not*
 > start-anchored, and a missing `profile_terminal` as *not* terminal.
+
+> **v6 (2026-12-06).** Adds the optional `image_digest` and `image_digest_kind`
+> fields to each `container_starts` record: the digest of the image that start
+> ran, as the container runtime resolved it. The top-level `image_ref` is the
+> reference the workload asked for, often a mutable tag, so it cannot say which
+> image a past start ran once the tag has moved or the pod is gone; the start
+> digest can. Both fields are omitted when the sensor could not learn the
+> digest, and consumers treat a missing value as unknown. No v5 field
+> semantics changed; a v5 document is a valid v6 document apart from the
+> `schema_version` const.
 
 ## Versioning policy
 
@@ -91,19 +102,20 @@ field is absent entirely. Consumers should:
 - Not attempt to upgrade v1 documents in place; re-profile under the current
   sensor to obtain a v2 document.
 
-## Current (v4) field reference
+## Current (v6) field reference
 
 Top-level object:
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `schema_version` | integer | Always `4`. |
+| `schema_version` | integer | Always `6`. |
 | `container_id` | string | Runtime container ID profiled. |
 | `image_ref` | string | OCI image ref; omitted when unresolved (standalone mode). |
 | `profile_start` | RFC 3339 | Aggregator creation time (first witnessed start). |
 | `profile_end` | RFC 3339 | Snapshot time (container stop). |
-| `coverage` | object | R2 markers; always present. |
-| `container_starts` | array | R3 start records; always present (≥1 normally). |
+| `coverage` | object | R2 markers; always present (`adoption_mode` since v5). |
+| `profile_terminal` | boolean | **v5** — whether the window closed because the container stopped. |
+| `container_starts` | array | R3 start records; always present (≥1 normally). Each may carry the **v6** image digest. |
 | `event_loss` | object | **v3** — window-level event-loss counters; always present. |
 | `files` | object | File entries keyed by absolute path. |
 
@@ -154,9 +166,10 @@ The sensor **records** these signals; it does **not** score or interpret them.
 
 ### `container_starts` (R3 — restart markers)
 
-Array of `{ container_id, timestamp }`, in observation order — one per container
-start the sensor witnessed during the window via the NRI `StartContainer` hook
-(or adopted at sensor startup via `Synchronize`).
+Array of `{ container_id, timestamp, image_digest?, image_digest_kind? }`, in
+observation order — one per container start the sensor witnessed during the
+window via the NRI `StartContainer` hook (or adopted at sensor startup via
+`Synchronize`).
 
 - A consumer counts **full restarts within a single profile** as
   `len(container_starts) - 1`.
@@ -168,6 +181,34 @@ start the sensor witnessed during the window via the NRI `StartContainer` hook
   container already running before the sensor attached) is **not** listed here;
   that gap is surfaced instead by `coverage.process_start_observed = false` on
   the adopted container's profile.
+
+**Image digest (v6).** `image_digest` is the digest of the image the start ran,
+always in the bare form `sha256:<64 hex>`; `image_digest_kind` says what it
+identifies. The two fields appear together or not at all.
+
+| `image_digest_kind` | Meaning | How to match it |
+|---------------------|---------|-----------------|
+| `index-or-manifest` | The registry digest the image reference resolved to when the runtime pulled it: the image index digest for a multi-platform image, else the manifest digest. | Compare with a known manifest digest; if that fails, resolve the digest as an index for your platform and compare again. |
+| `config` | The digest of the image config blob (the node-local image ID). Reported when the image has no registry digest, for example an image loaded into the node rather than pulled. Platform-specific. | Compare with the config descriptor of a manifest you already know. It is not a registry manifest digest. |
+
+Sources, in order:
+
+1. The NRI container image, when the runtime reports it (containerd 2.4 and
+   later). Its registry digest gives `index-or-manifest`; without one, its
+   config digest gives `config`. Known at the start, so every snapshot carries it.
+2. Otherwise, in DaemonSet mode (`--controller-url`), the pod's
+   `status.containerStatuses[].imageID` for this container id. It is taken
+   from the pod read the sensor already makes at the start to find the owning
+   workload; when the kubelet has not reported the container by then, the
+   status is read again with back-off for about a minute, until the container
+   stops. A `repo@sha256:…` value gives
+   `index-or-manifest`; a bare `sha256:…` value is the runtime's image ID and
+   gives `config`. Snapshots taken before the kubelet reports the container
+   carry no digest, and neither does a container that stops before it does.
+
+Neither source distinguishes an index digest from a single-platform manifest
+digest, so the sensor never claims a platform manifest. A missing digest means
+unknown, never "no image".
 
 ### `event_loss` (v3 — window-level event-loss counters)
 

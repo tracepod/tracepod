@@ -48,6 +48,10 @@ var publishedSchemaHashes = map[string]string{
 	// entries, so it reads as cleaner than a complete one. Additive; no v4 field
 	// semantics changed.
 	"v5.schema.json": "09fb35cfb1eb17e2e30262444e4411de72c5033998c2f491ff45d6c069038b44",
+	// v6 (2026-12-06): adds the optional container_starts[].image_digest and
+	// image_digest_kind (the image each witnessed start ran). Additive; no v5
+	// field semantics changed.
+	"v6.schema.json": "6295f4b1f8a439dff602eb2978eaba7b11cdb023ae10e6e5364afe0987a85383",
 }
 
 const schemaDir = "../docs/profile-schema"

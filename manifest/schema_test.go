@@ -111,6 +111,15 @@ func TestSchemaConformance_assembledManifests(t *testing.T) {
 			r.byStage[manifest.LossStageBPFReserveFailed] = 17
 			return a.Snapshot()
 		},
+		// v6: starts carrying the image digest (both kinds) must validate.
+		"start-image-digest": func() manifest.Manifest {
+			a := manifest.NewAggregator("digest-ctr-1", "app:v1")
+			a.RecordAttach(base, false)
+			a.RecordStart("digest-ctr-2", base.Add(30*time.Second))
+			a.SetStartImageDigest("digest-ctr-1", "docker.io/library/app@sha256:"+strings.Repeat("a", 64), manifest.ImageDigestIndexOrManifest)
+			a.SetStartImageDigest("digest-ctr-2", "sha256:"+strings.Repeat("b", 64), manifest.ImageDigestConfig)
+			return a.Snapshot()
+		},
 		// v3: the not_instrumented escape hatch (no reader) must validate too.
 		"event-loss-not-instrumented": func() manifest.Manifest {
 			a := manifest.NewAggregator("uninstrumented-ctr", "app:v1")
@@ -342,5 +351,46 @@ func TestSchemaConformance_versionIsCurrentInteger(t *testing.T) {
 	}
 	if bytes.Contains(body, []byte(`"schema_version":"`)) {
 		t.Errorf("schema_version must not be a string:\n%s", body)
+	}
+}
+
+// TestSchemaConformance_rejectsMalformedStartDigest: the v6 start digest must
+// be a bare sha256 digest with a known kind, and neither field may appear
+// without the other.
+func TestSchemaConformance_rejectsMalformedStartDigest(t *testing.T) {
+	sch := compileSchema(t)
+	a := manifest.NewAggregator("c", "")
+	a.RecordAttach(time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC), false)
+	body, err := json.Marshal(a.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := "sha256:" + strings.Repeat("a", 64)
+	cases := map[string]map[string]any{
+		"digest-without-kind": {"image_digest": digest},
+		"kind-without-digest": {"image_digest_kind": "config"},
+		"repo-prefixed":       {"image_digest": "nginx@" + digest, "image_digest_kind": "config"},
+		"short-digest":        {"image_digest": digest[:20], "image_digest_kind": "config"},
+		"unknown-kind":        {"image_digest": digest, "image_digest_kind": "platform"},
+	}
+	for name, extra := range cases {
+		t.Run(name, func(t *testing.T) {
+			var doc map[string]any
+			if err := json.Unmarshal(body, &doc); err != nil {
+				t.Fatal(err)
+			}
+			start := doc["container_starts"].([]any)[0].(map[string]any)
+			for k, v := range extra {
+				start[k] = v
+			}
+			raw, _ := json.Marshal(doc)
+			inst, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sch.Validate(inst); err == nil {
+				t.Errorf("schema accepted a malformed start digest: %s", raw)
+			}
+		})
 	}
 }

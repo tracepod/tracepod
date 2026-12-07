@@ -3,7 +3,9 @@ package sensor
 import (
 	"context"
 	"fmt"
+	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -57,6 +59,25 @@ func (r *k8sResolver) ResolveWorkload(ctx context.Context, namespace, podName st
 	if err != nil {
 		return "", "", fmt.Errorf("get pod %s/%s: %w", namespace, podName, err)
 	}
+	return r.workloadForPod(ctx, pod)
+}
+
+// ResolveWorkloadImage implements WorkloadImageResolver: ResolveWorkload plus
+// the imageID the same pod read reports for containerID ("" when not yet).
+func (r *k8sResolver) ResolveWorkloadImage(ctx context.Context, namespace, podName, containerID string) (string, string, string, error) {
+	pod, err := r.client.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
+	if err != nil {
+		return "", "", "", fmt.Errorf("get pod %s/%s: %w", namespace, podName, err)
+	}
+	imageID := ImageIDForContainer(pod, containerID)
+	dep, imageRef, err := r.workloadForPod(ctx, pod)
+	return dep, imageRef, imageID, err
+}
+
+// workloadForPod resolves the owning workload and first-container image ref
+// of an already-fetched pod.
+func (r *k8sResolver) workloadForPod(ctx context.Context, pod *corev1.Pod) (string, string, error) {
+	namespace := pod.Namespace
 
 	// Best-effort image ref: prefer Status (actual running image incl. digest)
 	// then fall back to Spec (declared image).
@@ -98,4 +119,59 @@ func (r *k8sResolver) ResolveWorkload(ctx context.Context, namespace, podName st
 // ResolveDeployment is a backward-compat alias for ResolveWorkload.
 func (r *k8sResolver) ResolveDeployment(ctx context.Context, namespace, podName string) (string, string, error) {
 	return r.ResolveWorkload(ctx, namespace, podName)
+}
+
+// WorkloadImageResolver is a WorkloadResolver that also returns, from the
+// same pod read, the imageID the pod status reports for one container (see
+// ContainerImageResolver). The start-time resolve uses it so learning the
+// image digest usually costs no extra API call.
+type WorkloadImageResolver interface {
+	ResolveWorkloadImage(ctx context.Context, namespace, podName, containerID string) (workloadName, imageRef, imageID string, err error)
+}
+
+// ContainerImageResolver looks up the image a running container uses, from
+// its pod's status. Implemented by the in-cluster resolver; callers check for
+// it with a type assertion so test fakes need not implement it.
+type ContainerImageResolver interface {
+	// ContainerImageID returns containerStatuses[].imageID of the container
+	// whose containerID ends in "://<containerID>" (init and ephemeral
+	// containers included). It returns "" with a nil error while the kubelet
+	// has not reported that container yet.
+	ContainerImageID(ctx context.Context, namespace, podName, containerID string) (string, error)
+}
+
+// ContainerImageID implements ContainerImageResolver.
+func (r *k8sResolver) ContainerImageID(ctx context.Context, namespace, podName, containerID string) (string, error) {
+	pod, err := r.client.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("get pod %s/%s: %w", namespace, podName, err)
+	}
+	return ImageIDForContainer(pod, containerID), nil
+}
+
+// ImageIDForContainer returns the imageID the pod status reports for the
+// container with runtime id containerID, or "" when the status does not list
+// that container (yet). Status container ids carry a runtime scheme
+// ("containerd://<id>"); only the part after "://" is compared.
+func ImageIDForContainer(pod *corev1.Pod, containerID string) string {
+	if pod == nil || containerID == "" {
+		return ""
+	}
+	lists := [][]corev1.ContainerStatus{
+		pod.Status.ContainerStatuses,
+		pod.Status.InitContainerStatuses,
+		pod.Status.EphemeralContainerStatuses,
+	}
+	for _, statuses := range lists {
+		for _, cs := range statuses {
+			id := cs.ContainerID
+			if i := strings.Index(id, "://"); i >= 0 {
+				id = id[i+3:]
+			}
+			if id == containerID {
+				return cs.ImageID
+			}
+		}
+	}
+	return ""
 }
