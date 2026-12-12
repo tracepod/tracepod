@@ -11,6 +11,9 @@
 #      profile_end) followed by exactly ONE terminal POST, which is last.
 #   2. flag off (default): the same workload produces exactly ONE POST, the
 #      terminal one.
+#   3. a two-container pod whose FIRST container is a busybox sidecar: each
+#      container's profile carries its own image_ref (nginx for the app, not
+#      the sidecar's busybox).
 #
 # Usage:
 #   bash hack/e2e/run-snapshot-e2e.sh [--keep-cluster]
@@ -93,6 +96,7 @@ class H(BaseHTTPRequestHandler):
                 "profile_end": m.get("profile_end"),
                 "terminal": m.get("profile_terminal"),
                 "files": len(m.get("files") or {}),
+                "image_ref": m.get("image_ref"),
             }
             with open(LOG, "a") as f:
                 f.write(json.dumps(rec) + "\n")
@@ -210,5 +214,52 @@ echo "${OFF}" | jq -c '.[] | {t:(.recv|floor), terminal, files}'
 [ "$(echo "${OFF}" | jq 'length')" -eq 1 ] || { fail "flag off: want exactly 1 POST, got $(echo "${OFF}" | jq 'length')"; exit 1; }
 [ "$(echo "${OFF}" | jq '.[0].terminal')" = "true" ] || { fail "flag off: the single POST is not terminal"; exit 1; }
 info "scenario 2 OK: exactly one terminal POST"
+
+# ── Scenario 3: sidecar first ───────────────────────────────────────────────────
+info "scenario 3: two-container pod with a busybox sidecar first"
+kubectl apply -f - >/dev/null <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sidecar-first
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: sidecar-first}
+  template:
+    metadata:
+      labels: {app: sidecar-first}
+    spec:
+      containers:
+        - name: log-agent
+          image: busybox:1.36
+          command: ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 1; done"]
+        - name: app
+          image: nginx:alpine
+YAML
+kubectl rollout status deployment/sidecar-first --timeout=90s
+# container id → container name, while the pod is still live
+IDS=$(kubectl get pod -l app=sidecar-first -o json \
+  | jq -c '[.items[0].status.containerStatuses[] | {key: (.containerID | sub("^[^:]*://"; "")), value: .name}] | from_entries')
+echo "container ids: ${IDS}"
+sleep 10
+kubectl scale deployment/sidecar-first --replicas=0 >/dev/null
+for _ in $(seq 1 30); do
+  [ "$(jq -s '[.[] | select(.path=="/internal/profiles/default/sidecar-first") | select(.terminal==true)] | length' "${RECEIVER_LOG}")" -ge 2 ] && break
+  sleep 2
+done
+SC=$(posts_for sidecar-first)
+echo "${SC}" | jq -c '.[] | {terminal, container_id: (.container_id[0:12]), image_ref}'
+for want in "app:nginx" "log-agent:busybox"; do
+  name=${want%%:*}; repo=${want#*:}
+  id=$(echo "${IDS}" | jq -r --arg n "${name}" 'to_entries[] | select(.value==$n) | .key')
+  [ -n "${id}" ] || { fail "no container id for ${name}"; exit 1; }
+  ref=$(echo "${SC}" | jq -r --arg id "${id}" '[.[] | select(.container_id==$id and .terminal==true)][0].image_ref // ""')
+  case "${ref}" in
+    *"${repo}"*) info "${name}: image_ref=${ref}" ;;
+    *) fail "${name}: image_ref=\"${ref}\", want the ${repo} image"; exit 1 ;;
+  esac
+done
+info "scenario 3 OK: each container's profile carries its own image"
 
 info "PASS"
