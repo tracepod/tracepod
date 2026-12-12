@@ -2,8 +2,8 @@ apiVersion: v2
 name: tracepod
 description: eBPF container file profiler for Kubernetes — sensor DaemonSet
 type: application
-version: 0.2.19
-appVersion: "0.2.19"
+version: 0.2.20
+appVersion: "0.2.20"
 keywords:
   - ebpf
   - security
