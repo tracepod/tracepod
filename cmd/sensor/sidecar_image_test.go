@@ -143,13 +143,13 @@ func TestSidecarFirst_StopFallbackLookup(t *testing.T) {
 	res := sidecarFirstResolver(t, true)
 	r := newRouter(nil, "", "", "n", res, false)
 	target := &postTarget{containerID: appCtrID, containerName: "app", pod: container.PodMeta{Namespace: "ns", Name: "web-1"}}
-	dep, ref, id, err := r.resolveTarget(context.Background(), target, target.pod)
-	if err != nil || dep != "web" || ref != appRef || id != appImageID {
-		t.Errorf("resolveTarget = (%q, %q, %q, %v)", dep, ref, id, err)
+	rc, err := r.resolveTarget(context.Background(), target, target.pod)
+	if err != nil || rc.Workload != "web" || rc.ImageRef != appRef || rc.ImageID != appImageID || rc.Kind != manifest.ContainerKindRegular {
+		t.Errorf("resolveTarget = (%+v, %v)", rc, err)
 	}
 	// Without a name (start missed), the status entry is matched by id.
 	target.containerName = ""
-	if _, ref, _, _ := r.resolveTarget(context.Background(), target, target.pod); ref != appRef {
-		t.Errorf("by id only: ref = %q, want %q", ref, appRef)
+	if rc, _ := r.resolveTarget(context.Background(), target, target.pod); rc.ImageRef != appRef {
+		t.Errorf("by id only: ref = %q, want %q", rc.ImageRef, appRef)
 	}
 }

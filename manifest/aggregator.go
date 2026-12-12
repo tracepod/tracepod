@@ -19,6 +19,8 @@ type Aggregator struct {
 	mu           sync.Mutex
 	containerID  string
 	imageRef     string
+	ctrName      string
+	ctrKind      ContainerKind
 	profileStart time.Time
 
 	// R2 coverage evidence. attachKnown gates ProcessStartObserved — without a
@@ -169,6 +171,25 @@ func (a *Aggregator) SetImageRef(ref string) {
 	a.mu.Unlock()
 }
 
+// SetContainerName stores the profiled container's name within its pod
+// (schema v7). Safe to call concurrently with RecordFile and Snapshot.
+func (a *Aggregator) SetContainerName(name string) {
+	a.mu.Lock()
+	a.ctrName = name
+	a.mu.Unlock()
+}
+
+// SetContainerKind stores which pod spec list the container comes from
+// (schema v7). An invalid kind records nothing.
+func (a *Aggregator) SetContainerKind(k ContainerKind) {
+	if !k.Valid() {
+		return
+	}
+	a.mu.Lock()
+	a.ctrKind = k
+	a.mu.Unlock()
+}
+
 // RecordFile records a single file-open event. If path already exists in the
 // manifest the Count is incremented, LastSeen is updated, and any new AccessModes
 // are merged in. t is the observation timestamp; pass time.Now() for live events.
@@ -297,6 +318,8 @@ func (a *Aggregator) Snapshot() Manifest {
 		SchemaVersion:   SchemaVersion,
 		ContainerID:     a.containerID,
 		ImageRef:        a.imageRef,
+		ContainerName:   a.ctrName,
+		ContainerKind:   a.ctrKind,
 		ProfileStart:    a.profileStart,
 		ProfileEnd:      time.Now().UTC(),
 		Coverage:        cov,

@@ -34,16 +34,22 @@ import "time"
 //     That distinction cannot be derived from timestamps: a truncated window
 //     yields *fewer* file observations, so it reads as cleaner than a complete
 //     one rather than obviously broken. No v4 field semantics changed.
-//   - v6 (current, integer 6): adds the optional image_digest and
+//   - v6 (integer 6): adds the optional image_digest and
 //     image_digest_kind fields to each container_starts record: the digest of
 //     the image that container start ran, as the runtime resolved it. A tag can
 //     move between starts, so the image_ref alone cannot say which image ran.
 //     Both fields are omitted when the sensor could not learn the digest;
 //     consumers treat a missing value as unknown. No v5 field semantics changed.
+//   - v7 (current, integer 7): adds the optional top-level container_name (the
+//     profiled container's name within its pod, as the runtime reports it) and
+//     container_kind (container | init | ephemeral, from the pod spec). A pod
+//     can run several containers under one workload, so a profile needs both
+//     to say which container it describes. Both are omitted when unknown;
+//     consumers treat a missing value as unknown. No v6 field semantics changed.
 //
 // Consumers MUST treat any profile lacking an integer schema_version (i.e. the
 // legacy string "1" form, or no field at all) as a legacy v1 profile.
-const SchemaVersion = 6
+const SchemaVersion = 7
 
 // AdoptionMode records how the sensor came to watch a container. It is the
 // provenance of the observation window, and it is what lets a consumer decide
@@ -253,6 +259,23 @@ type Coverage struct {
 	AdoptionMode AdoptionMode `json:"adoption_mode,omitempty"`
 }
 
+// ContainerKind is the pod spec list a profiled container comes from (v7).
+type ContainerKind string
+
+const (
+	// ContainerKindRegular is an entry of spec.containers.
+	ContainerKindRegular ContainerKind = "container"
+	// ContainerKindInit is an entry of spec.initContainers.
+	ContainerKindInit ContainerKind = "init"
+	// ContainerKindEphemeral is an entry of spec.ephemeralContainers.
+	ContainerKindEphemeral ContainerKind = "ephemeral"
+)
+
+// Valid reports whether k is one of the defined kinds.
+func (k ContainerKind) Valid() bool {
+	return k == ContainerKindRegular || k == ContainerKindInit || k == ContainerKindEphemeral
+}
+
 // Manifest is the file observation record for one container profiling run.
 // Written to profiles/<container-id>/files.json by the sensor on StopContainer
 // (standalone mode) or POSTed to the controller (DaemonSet mode).
@@ -265,11 +288,24 @@ type Coverage struct {
 // backwards. Consumers computing first-seen-unique-path curves should bucket at
 // second resolution or coarser and tolerate small non-monotonicities.
 type Manifest struct {
-	SchemaVersion int       `json:"schema_version"`
-	ContainerID   string    `json:"container_id"`
-	ImageRef      string    `json:"image_ref,omitempty"`
-	ProfileStart  time.Time `json:"profile_start"`
-	ProfileEnd    time.Time `json:"profile_end"`
+	SchemaVersion int    `json:"schema_version"`
+	ContainerID   string `json:"container_id"`
+	ImageRef      string `json:"image_ref,omitempty"`
+
+	// ContainerName (v7) is the profiled container's name within its pod, as
+	// the container runtime reports it (NRI). Empty when unknown (a container
+	// watched by --cgroup-path, or a runtime without NRI).
+	ContainerName string `json:"container_name,omitempty"`
+
+	// ContainerKind (v7) says which part of the pod spec the container comes
+	// from: a regular container, an init container (sidecar init containers
+	// included) or an ephemeral container (e.g. one added by kubectl debug,
+	// which is not part of the workload's template). Learned from the pod
+	// spec in DaemonSet mode; empty when unknown.
+	ContainerKind ContainerKind `json:"container_kind,omitempty"`
+
+	ProfileStart time.Time `json:"profile_start"`
+	ProfileEnd   time.Time `json:"profile_end"`
 
 	// Coverage holds the v2 coverage markers (R2). Always present.
 	Coverage Coverage `json:"coverage"`

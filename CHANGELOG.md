@@ -6,6 +6,18 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Profile schema v7: the optional top-level `container_name` (the profiled
+  container's name within its pod, as the runtime reports it over NRI) and
+  `container_kind` (`container`, `init` or `ephemeral`, from the pod spec in
+  DaemonSet mode). Each container of a pod is profiled separately and its
+  profiles are posted under the same workload, so before v7 a consumer could
+  not tell an app's profile from a sidecar's. Ephemeral containers (for
+  example from `kubectl debug`) are still profiled and posted, now marked
+  `ephemeral` so a consumer can leave them out. Both fields are omitted when
+  unknown; no v6 field semantics changed.
+
 ### Fixed
 
 - In Kubernetes mode the sensor took a profile's `image_ref` from the pod's

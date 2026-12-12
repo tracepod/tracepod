@@ -399,7 +399,10 @@ type postTarget struct {
 	// by the flush path, both under the router mutex.
 	deployment string
 	imageRef   string
-	resolved   bool
+	// kind is the container's pod spec list (schema v7), from the same
+	// resolve; "" when unknown.
+	kind     manifest.ContainerKind
+	resolved bool
 
 	// resolveDone is non-nil when a start-time async resolve was launched and is
 	// closed when it finishes (success or failure). The flush path waits on it —
@@ -523,6 +526,9 @@ func (r *cgroupRouter) onContainerStart(info container.StartInfo) {
 	agg := manifest.NewAggregator(info.ContainerID, "")
 	agg.RecordAttach(info.AttachTime, info.ProcessAlreadyRunning)
 	agg.RecordAdoptionMode(info.AdoptionMode)
+	// Schema v7: which of the pod's containers this is. The name comes from
+	// the runtime now; the kind from the pod read below.
+	agg.SetContainerName(info.ContainerName)
 	// Schema v6: the image this start runs. The runtime's NRI image is exact
 	// and available now; without it, learn it from the pod status below.
 	haveDigest := info.ImageDigest != "" &&
@@ -659,9 +665,9 @@ func (r *cgroupRouter) resolveWorkloadAsync(target *postTarget, agg *manifest.Ag
 	defer close(target.resolveDone)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	dep, imageRef, imageID, err := r.resolveTarget(ctx, target, pod)
+	rc, err := r.resolveTarget(ctx, target, pod)
 	cancel()
-	if imageID != "" && !target.digestKnown.Load() && r.recordPodImageID(agg, target, imageID) {
+	if rc.ImageID != "" && !target.digestKnown.Load() && r.recordPodImageID(agg, target, rc.ImageID) {
 		fmt.Fprintf(os.Stderr, "sensor: image digest container=%s from the start-time pod read\n", shortID(target.containerID))
 	}
 	if err != nil {
@@ -671,25 +677,28 @@ func (r *cgroupRouter) resolveWorkloadAsync(target *postTarget, agg *manifest.Ag
 	}
 
 	r.mu.Lock()
-	target.deployment = dep
-	target.imageRef = imageRef
+	target.deployment = rc.Workload
+	target.imageRef = rc.ImageRef
+	target.kind = rc.Kind
 	target.resolved = true
 	r.mu.Unlock()
-	if imageRef != "" {
-		agg.SetImageRef(imageRef)
+	if rc.ImageRef != "" {
+		agg.SetImageRef(rc.ImageRef)
 	}
+	agg.SetContainerKind(rc.Kind)
 }
 
 // resolveTarget resolves the owning workload of target's pod and the image of
 // target's own container (not the pod's first container, which may be a
-// sidecar), plus the imageID the same pod read reports for it. Resolvers
-// without container identity (test fakes) fall back to ResolveWorkload.
-func (r *cgroupRouter) resolveTarget(ctx context.Context, target *postTarget, pod container.PodMeta) (dep, imageRef, imageID string, err error) {
+// sidecar), plus the imageID and kind the same pod read reports for it.
+// Resolvers without container identity (test fakes) fall back to
+// ResolveWorkload.
+func (r *cgroupRouter) resolveTarget(ctx context.Context, target *postTarget, pod container.PodMeta) (sensor.ResolvedContainer, error) {
 	if wir, ok := r.resolver.(sensor.WorkloadImageResolver); ok {
-		return wir.ResolveWorkloadImage(ctx, pod.Namespace, pod.Name, target.containerID, target.containerName)
+		return wir.ResolveContainer(ctx, pod.Namespace, pod.Name, target.containerID, target.containerName)
 	}
-	dep, imageRef, err = r.resolver.ResolveWorkload(ctx, pod.Namespace, pod.Name)
-	return dep, imageRef, "", err
+	dep, imageRef, err := r.resolver.ResolveWorkload(ctx, pod.Namespace, pod.Name)
+	return sensor.ResolvedContainer{Workload: dep, ImageRef: imageRef}, err
 }
 
 // onContainerStop is called by the NRI plugin when a container stops. It runs
@@ -814,20 +823,20 @@ func (r *cgroupRouter) deliver(agg *manifest.Aggregator, target *postTarget, sna
 	}
 
 	r.mu.RLock()
-	dep, imageRef, resolved := target.deployment, target.imageRef, target.resolved
+	dep, imageRef, kind, resolved := target.deployment, target.imageRef, target.kind, target.resolved
 	r.mu.RUnlock()
 	if !resolved {
 		if r.resolver == nil {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		d, ir, _, err := r.resolveTarget(ctx, target, target.pod)
+		rc, err := r.resolveTarget(ctx, target, target.pod)
 		cancel()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "sensor: K8s lookup failed for %s/%s: %v\n", target.pod.Namespace, target.pod.Name, err)
 			return
 		}
-		dep, imageRef = d, ir
+		dep, imageRef, kind = rc.Workload, rc.ImageRef, rc.Kind
 	}
 	if dep == "" {
 		// Bare pods (no Deployment/StatefulSet owner) are never profiled:
@@ -839,6 +848,10 @@ func (r *cgroupRouter) deliver(agg *manifest.Aggregator, target *postTarget, sna
 	if imageRef != "" {
 		agg.SetImageRef(imageRef)
 		snap.ImageRef = imageRef // keep this snapshot: re-taking would drop the terminal flag
+	}
+	if kind.Valid() && snap.ContainerKind == "" {
+		agg.SetContainerKind(kind)
+		snap.ContainerKind = kind
 	}
 
 	if err := r.postSnapshot(context.Background(), target, dep, imageRef, snap); err != nil {

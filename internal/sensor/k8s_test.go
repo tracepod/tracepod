@@ -9,6 +9,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/tracepod/tracepod/manifest"
 )
 
 func newResolver(objs ...interface{}) *k8sResolver {
@@ -272,6 +274,12 @@ func TestK8sResolver_ContainerImageID(t *testing.T) {
 	var _ ContainerImageResolver = r
 }
 
+// resolveImage is ResolveContainer flattened for table tests.
+func resolveImage(r *k8sResolver, ctx context.Context, ns, pod, id, name string) (string, string, string, error) {
+	rc, err := r.ResolveContainer(ctx, ns, pod, id, name)
+	return rc.Workload, rc.ImageRef, rc.ImageID, err
+}
+
 func TestK8sResolver_ResolveWorkloadImage(t *testing.T) {
 	pod := makePod("prod", "web-1", "web-rs")
 	pod.Status.ContainerStatuses = []corev1.ContainerStatus{
@@ -280,11 +288,11 @@ func TestK8sResolver_ResolveWorkloadImage(t *testing.T) {
 	rs := appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "web-rs",
 		OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "web"}}}}
 	r := newResolver(pod, rs)
-	dep, _, imageID, err := r.ResolveWorkloadImage(context.Background(), "prod", "web-1", "abc", "app")
+	dep, _, imageID, err := resolveImage(r, context.Background(), "prod", "web-1", "abc", "app")
 	if err != nil || dep != "web" || imageID != "docker.io/library/nginx@sha256:2222" {
-		t.Errorf("ResolveWorkloadImage = (%q, %q, %v)", dep, imageID, err)
+		t.Errorf("ResolveContainer = (%q, %q, %v)", dep, imageID, err)
 	}
-	_, _, imageID, _ = r.ResolveWorkloadImage(context.Background(), "prod", "web-1", "other", "")
+	_, _, imageID, _ = resolveImage(r, context.Background(), "prod", "web-1", "other", "")
 	if imageID != "" {
 		t.Errorf("unlisted container: imageID %q", imageID)
 	}
@@ -321,29 +329,34 @@ func TestK8sResolver_ResolveWorkloadImage_SidecarFirst(t *testing.T) {
 		pod                corev1.Pod
 		containerID, cname string
 		wantRef, wantID    string
+		wantKind           manifest.ContainerKind
 	}{
 		{"status lists the app: matched by id", withSidecarStatuses(sidecarFirstPod()), "app1", "app",
-			"docker.io/library/nginx:1.25-alpine", "docker.io/library/nginx@sha256:" + strings.Repeat("2", 64)},
+			"docker.io/library/nginx:1.25-alpine", "docker.io/library/nginx@sha256:" + strings.Repeat("2", 64), manifest.ContainerKindRegular},
 		{"matched by id without a name", withSidecarStatuses(sidecarFirstPod()), "app1", "",
-			"docker.io/library/nginx:1.25-alpine", "docker.io/library/nginx@sha256:" + strings.Repeat("2", 64)},
+			"docker.io/library/nginx:1.25-alpine", "docker.io/library/nginx@sha256:" + strings.Repeat("2", 64), manifest.ContainerKindRegular},
 		{"sidecar profiled: its own image", withSidecarStatuses(sidecarFirstPod()), "side1", "proxy",
-			"example.org/mesh/proxy:1.0", "example.org/mesh/proxy@sha256:" + strings.Repeat("1", 64)},
+			"example.org/mesh/proxy:1.0", "example.org/mesh/proxy@sha256:" + strings.Repeat("1", 64), manifest.ContainerKindRegular},
 		{"status empty at start: matched by name from the spec", sidecarFirstPod(), "app1", "app",
-			"nginx:1.25-alpine", ""},
+			"nginx:1.25-alpine", "", manifest.ContainerKindRegular},
 		{"init container by id", withSidecarStatuses(sidecarFirstPod()), "init1", "setup",
-			"docker.io/library/busybox:1.36", "docker.io/library/busybox@sha256:" + strings.Repeat("3", 64)},
-		{"init container by name before status", sidecarFirstPod(), "init1", "setup", "busybox:1.36", ""},
-		{"unknown container in a multi-container pod: no image, never the first", sidecarFirstPod(), "zzz", "", "", ""},
+			"docker.io/library/busybox:1.36", "docker.io/library/busybox@sha256:" + strings.Repeat("3", 64), manifest.ContainerKindInit},
+		{"init container by name before status", sidecarFirstPod(), "init1", "setup", "busybox:1.36", "", manifest.ContainerKindInit},
+		{"unknown container in a multi-container pod: no image, never the first", sidecarFirstPod(), "zzz", "", "", "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newResolver(tc.pod, rs)
-			dep, ref, id, err := r.ResolveWorkloadImage(context.Background(), "prod", "web-1", tc.containerID, tc.cname)
+			dep, ref, id, err := resolveImage(r, context.Background(), "prod", "web-1", tc.containerID, tc.cname)
 			if err != nil || dep != "web" {
 				t.Fatalf("dep=%q err=%v", dep, err)
 			}
 			if ref != tc.wantRef || id != tc.wantID {
 				t.Errorf("got ref=%q imageID=%q, want ref=%q imageID=%q", ref, id, tc.wantRef, tc.wantID)
+			}
+			rc, _ := r.ResolveContainer(context.Background(), "prod", "web-1", tc.containerID, tc.cname)
+			if rc.Kind != tc.wantKind {
+				t.Errorf("kind = %q, want %q", rc.Kind, tc.wantKind)
 			}
 		})
 	}
@@ -354,7 +367,7 @@ func TestK8sResolver_ResolveWorkloadImage_SidecarFirst(t *testing.T) {
 // taken by id, so it never belongs to the previous instance.
 func TestK8sResolver_ResolveWorkloadImage_RestartNotYetReported(t *testing.T) {
 	r := newResolver(withSidecarStatuses(sidecarFirstPod()), makeRS("prod", "web-rs", "web"))
-	_, ref, id, err := r.ResolveWorkloadImage(context.Background(), "prod", "web-1", "app2", "app")
+	_, ref, id, err := resolveImage(r, context.Background(), "prod", "web-1", "app2", "app")
 	if err != nil || ref != "nginx:1.25-alpine" || id != "" {
 		t.Errorf("got ref=%q imageID=%q err=%v", ref, id, err)
 	}
@@ -386,5 +399,29 @@ func TestWorkloadResolver_SidecarFirst_NoIdentity(t *testing.T) {
 	dep, ref, err := r.ResolveWorkload(context.Background(), "prod", "web-1")
 	if err != nil || dep != "web" || ref != "" {
 		t.Errorf("got dep=%q ref=%q err=%v", dep, ref, err)
+	}
+}
+
+func TestContainerKindForContainer(t *testing.T) {
+	pod := withSidecarStatuses(sidecarFirstPod())
+	pod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debugger", Image: "busybox:1.37"}}}
+	cases := []struct {
+		id, name string
+		want     manifest.ContainerKind
+	}{
+		{"app1", "", manifest.ContainerKindRegular},
+		{"init1", "", manifest.ContainerKindInit},
+		{"", "debugger", manifest.ContainerKindEphemeral},
+		{"eph-not-reported", "debugger", manifest.ContainerKindEphemeral},
+		{"zzz", "", ""},
+	}
+	for _, c := range cases {
+		if got := ContainerKindForContainer(&pod, c.id, c.name); got != c.want {
+			t.Errorf("ContainerKindForContainer(%q, %q) = %q, want %q", c.id, c.name, got, c.want)
+		}
+	}
+	single := makePod("prod", "one", "rs")
+	if got := ContainerKindForContainer(&single, "", ""); got != manifest.ContainerKindRegular {
+		t.Errorf("single container = %q", got)
 	}
 }

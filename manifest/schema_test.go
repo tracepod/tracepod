@@ -120,6 +120,26 @@ func TestSchemaConformance_assembledManifests(t *testing.T) {
 			a.SetStartImageDigest("digest-ctr-2", "sha256:"+strings.Repeat("b", 64), manifest.ImageDigestConfig)
 			return a.Snapshot()
 		},
+		// v7: the container's name and kind (every kind) must validate.
+		"container-name-and-kind": func() manifest.Manifest {
+			a := manifest.NewAggregator("named-ctr", "app:v1")
+			a.RecordAttach(base, false)
+			a.SetContainerName("app")
+			a.SetContainerKind(manifest.ContainerKindRegular)
+			return a.Snapshot()
+		},
+		"init-container": func() manifest.Manifest {
+			a := manifest.NewAggregator("init-ctr", "busybox:1.36")
+			a.SetContainerName("setup")
+			a.SetContainerKind(manifest.ContainerKindInit)
+			return a.Snapshot()
+		},
+		"ephemeral-container": func() manifest.Manifest {
+			a := manifest.NewAggregator("eph-ctr", "busybox:1.37")
+			a.SetContainerName("debugger")
+			a.SetContainerKind(manifest.ContainerKindEphemeral)
+			return a.Snapshot()
+		},
 		// v3: the not_instrumented escape hatch (no reader) must validate too.
 		"event-loss-not-instrumented": func() manifest.Manifest {
 			a := manifest.NewAggregator("uninstrumented-ctr", "app:v1")
@@ -390,6 +410,41 @@ func TestSchemaConformance_rejectsMalformedStartDigest(t *testing.T) {
 			}
 			if err := sch.Validate(inst); err == nil {
 				t.Errorf("schema accepted a malformed start digest: %s", raw)
+			}
+		})
+	}
+}
+
+// TestSchemaConformance_rejectsMalformedContainerIdentity: the v7
+// container_kind is a closed enum and container_name is never empty.
+func TestSchemaConformance_rejectsMalformedContainerIdentity(t *testing.T) {
+	sch := compileSchema(t)
+	body, err := json.Marshal(manifest.NewAggregator("c", "").Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]map[string]any{
+		"unknown-kind": {"container_kind": "sidecar"},
+		"empty-kind":   {"container_kind": ""},
+		"empty-name":   {"container_name": ""},
+		"numeric-name": {"container_name": 3},
+	}
+	for name, extra := range cases {
+		t.Run(name, func(t *testing.T) {
+			var doc map[string]any
+			if err := json.Unmarshal(body, &doc); err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range extra {
+				doc[k] = v
+			}
+			raw, _ := json.Marshal(doc)
+			inst, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sch.Validate(inst); err == nil {
+				t.Errorf("schema accepted a malformed container identity: %s", raw)
 			}
 		})
 	}

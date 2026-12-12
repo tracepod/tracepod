@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tracepod/tracepod/internal/container"
+	"github.com/tracepod/tracepod/internal/sensor"
 	"github.com/tracepod/tracepod/manifest"
 )
 
@@ -23,18 +24,18 @@ type imageResolver struct {
 	imageID string
 	lookups int
 
-	// startImageID is what the start-time resolve (ResolveWorkloadImage)
+	// startImageID is what the start-time resolve (ResolveContainer)
 	// reports for the container; resolves counts those calls.
 	startImageID string
 	resolves     int
 }
 
-func (f *imageResolver) ResolveWorkloadImage(ctx context.Context, ns, pod, _, _ string) (string, string, string, error) {
+func (f *imageResolver) ResolveContainer(ctx context.Context, ns, pod, _, _ string) (sensor.ResolvedContainer, error) {
 	dep, ref, err := f.ResolveWorkload(ctx, ns, pod)
 	f.imu.Lock()
 	defer f.imu.Unlock()
 	f.resolves++
-	return dep, ref, f.startImageID, err
+	return sensor.ResolvedContainer{Workload: dep, ImageRef: ref, ImageID: f.startImageID}, err
 }
 
 func (f *imageResolver) ContainerImageID(_ context.Context, _, _, _ string) (string, error) {
