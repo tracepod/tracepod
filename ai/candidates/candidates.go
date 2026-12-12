@@ -53,7 +53,8 @@ func LoadInventory(r io.Reader) ([]Entry, error) {
 	return doc.Files, nil
 }
 
-// Match kinds, strongest first.
+// Match kinds, strongest first. MatchQuoted means the log names the exact
+// absolute path, quoted or (on an error line) unquoted.
 const (
 	MatchQuoted   = "quoted"
 	MatchBasename = "basename"
@@ -87,8 +88,16 @@ const (
 )
 
 var (
-	errorLine    = regexp.MustCompile(`(?i)error|exception|not found|no module|cannot|failed|undefined symbol|no such file`)
-	quotedPath   = regexp.MustCompile(`["'](/[^"']+)["']`)
+	errorLine  = regexp.MustCompile(`(?i)error|exception|not found|no module|cannot|failed|undefined symbol|no such file|\bmissing\b|\bfatal\b|\bpanic\b|does not exist|unable to|could not|can't`)
+	quotedPath = regexp.MustCompile(`["'](/[^"']+)["']`)
+	// barePath finds an unquoted absolute path: a slash at the start of the
+	// line or after a separator, then path characters. Trailing sentence
+	// punctuation is trimmed by the caller.
+	barePath = regexp.MustCompile(`(?:^|[\s(\[=,:])(/[A-Za-z0-9._@%+~-][A-Za-z0-9._@%+~/-]*)`)
+	// moduleName captures the module a Python import failure names: "No
+	// module named 'x'" (ModuleNotFoundError, ImportError) and "cannot import
+	// name 'y' from 'x'". The name is used even when it is a generic word.
+	moduleName   = regexp.MustCompile(`(?i)(?:no module named|cannot import name ['"]?[\w.]+['"]? from) ['"]?([A-Za-z_][\w.]*[A-Za-z0-9_])`)
 	dottedName   = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+`)
 	libName      = regexp.MustCompile(`lib[\w.+-]*\.so[\d.]*`)
 	wordToken    = regexp.MustCompile(`[A-Za-z0-9_][\w.+-]*`)
@@ -104,6 +113,7 @@ var (
 		"info": true, "panic": true, "java": true, "lang": true, "node": true, "main": true,
 		"permission": true, "denied": true, "connection": true, "refused": true, "timeout": true,
 		"timed": true, "out": true, "true": true, "false": true, "null": true, "none": true,
+		"missing": true, "exist": true, "exists": true, "does": true,
 	}
 )
 
@@ -117,9 +127,10 @@ type tokenInfo struct {
 //
 // The universe is every inventory entry that is absent from the hardened image
 // (InHardened == false) and not under /proc, /sys or /dev. Log lines that look
-// like errors yield tokens (quoted absolute paths, dotted module names, shared
-// library names, Java class names and plain words of three or more bytes), which
-// are matched to universe paths by, in order of strength, exact quoted path,
+// like errors yield tokens (absolute paths, quoted or not, dotted module names,
+// the module a Python import failure names, shared library names, Java class
+// names and plain words of three or more bytes that are not generic words),
+// which are matched to universe paths by, in order of strength, exact path,
 // basename, multi-component path segment sequence (a.b.c matches .../a/b/c) and
 // basename stem. A matched symlink also nominates its target when the target is
 // in the universe, one point lower per hop.
@@ -138,14 +149,17 @@ func Generate(entries []Entry, logs string, opt Options) []Candidate {
 		return nil
 	}
 
-	quoted := map[string]tokenInfo{} // absolute path -> evidence
-	plain := map[string]tokenInfo{}  // basename / stem tokens
-	multi := map[string]tokenInfo{}  // a/b/c tokens
+	quoted := map[string]tokenInfo{}  // absolute path -> evidence
+	modules := map[string]tokenInfo{} // a/b module names from import failures
+	plain := map[string]tokenInfo{}   // basename / stem tokens
+	multi := map[string]tokenInfo{}   // a/b/c tokens
 	order := 0
 	lines := 0
 	for _, raw := range strings.Split(logs, "\n") {
 		line := strings.TrimSpace(raw)
-		if line == "" || !errorLine.MatchString(line) {
+		// Error words inside a path ("/usr/bin/missing") do not make an
+		// error line.
+		if line == "" || !errorLine.MatchString(barePath.ReplaceAllString(quotedPath.ReplaceAllString(line, " "), " ")) {
 			continue
 		}
 		if lines++; lines > maxErrorLines {
@@ -170,6 +184,21 @@ func Generate(entries []Entry, logs string, opt Options) []Candidate {
 			if b := path.Base(p); len(b) >= 3 {
 				add(plain, b)
 			}
+		}
+		for _, m := range barePath.FindAllStringSubmatch(line, -1) {
+			raw := strings.TrimRight(m[1], ".,;")
+			if strings.HasPrefix(raw, "//") || raw == "/" {
+				continue // URL authority or bare root, not a file path
+			}
+			p := path.Clean(raw)
+			add(quoted, p)
+			if b := path.Base(p); len(b) >= 3 {
+				add(plain, b)
+			}
+		}
+		for _, m := range moduleName.FindAllStringSubmatch(line, -1) {
+			add(plain, m[1]) // never filtered as a generic word
+			add(modules, strings.ReplaceAll(m[1], ".", "/"))
 		}
 		for _, d := range dottedName.FindAllString(line, -1) {
 			parts := strings.Split(d, ".")
@@ -218,6 +247,8 @@ func Generate(entries []Entry, logs string, opt Options) []Candidate {
 		default:
 			if tok, ok := segmentMatch(p, multiToks); ok {
 				c = Candidate{Path: p, Match: MatchSegment, Evidence: multi[tok].evidence}
+			} else if tok, ok := moduleMatch(p, modules); ok {
+				c = Candidate{Path: p, Match: MatchSegment, Evidence: modules[tok].evidence}
 			} else if tok, ok := stemMatch(path.Base(p), plain); ok {
 				c = Candidate{Path: p, Match: MatchStem, Evidence: plain[tok].evidence}
 			} else {
@@ -295,6 +326,22 @@ func segmentMatch(p string, toks []string) (string, bool) {
 			strings.HasSuffix(noExt, "/"+t) ||
 			strings.Contains(noExt, "/"+t+"/__init__") {
 			return t, true
+		}
+	}
+	return "", false
+}
+
+// moduleMatch reports whether p is the source or package form of a module an
+// import failure names: .../a/b.<ext> or .../a/b/__init__.<ext>. Unlike
+// segmentMatch it does not match every file under a package directory.
+func moduleMatch(p string, modules map[string]tokenInfo) (string, bool) {
+	noExt := strings.TrimSuffix(p, path.Ext(p))
+	if path.Base(noExt) == "__init__" {
+		noExt = path.Dir(noExt)
+	}
+	for i := 0; i < len(noExt); i++ {
+		if noExt[i] == '/' && has(modules, noExt[i+1:]) {
+			return noExt[i+1:], true
 		}
 	}
 	return "", false
