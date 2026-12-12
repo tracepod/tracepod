@@ -123,9 +123,14 @@ than `MaxInputBytes` (default 200 KB) are truncated from the middle.
 `ai/candidates` is pure Go and never calls a model. Given the `inventory.json`
 written by `harden build` and a workload's log text, `candidates.Generate`
 returns a ranked, capped list of paths that exist in the source image but not in
-the hardened image and that the logs refer to (quoted path 100, basename 80,
-path-segment 60, stem 40; symlink targets follow their link). A model may only
-select among these paths, never invent new ones.
+the hardened image and that the logs refer to (exact path 100, basename 80,
+path-segment 60, stem 40; symlink targets follow their link). Only error lines
+are read (error, exception, not found, no such file, missing, fatal, panic,
+does not exist, ...). An absolute path on such a line counts quoted or not, and
+the module a Python import failure names (`No module named 'x'`,
+`cannot import name 'y' from 'x'`) is used even when it is an everyday word
+such as `traceback`, matching `x.py`, `x/__init__.py` or a directory `x`. A
+model may only select among these paths, never invent new ones.
 
 ```go
 entries, _ := candidates.LoadInventory(f) // {"version":2,"files":[...]} (version 1 is also accepted)

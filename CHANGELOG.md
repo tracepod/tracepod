@@ -6,6 +6,18 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `ai/candidates` found no candidates for two common crash logs. An absolute
+  path on an error line now counts even when unquoted (`fatal:
+  /app/startup.conf missing`), and "missing", "fatal", "panic", "does not
+  exist", "unable to", "could not" and "can't" now mark error lines; error
+  words inside a path (`/usr/bin/missing`) do not. The module named by
+  `No module named 'x'` or `cannot import name 'y' from 'x'` is never dropped
+  as a generic word, so `ModuleNotFoundError: No module named 'traceback'`
+  points at the standard library's `traceback.py`, and `x/__init__.py` matches
+  a package. The result cap and the existing ranking are unchanged.
+
 ## [0.2.18] - 2026-12-07
 
 ### Added

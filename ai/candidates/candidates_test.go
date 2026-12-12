@@ -273,3 +273,98 @@ func TestLoadsHardenerInventory(t *testing.T) {
 		t.Fatalf("got %+v, %v", es, err)
 	}
 }
+
+// Crash logs whose only clue is an unquoted path or a module whose name is
+// also an ordinary log word.
+func TestUnquotedPathAndGenericModuleName(t *testing.T) {
+	py := []Entry{
+		f("/usr/local/lib/python3.12/traceback.py"),
+		f("/usr/local/lib/python3.12/__pycache__/traceback.cpython-312.pyc"),
+		d("/usr/local/lib/python3.12/encodings"),
+		f("/usr/local/lib/python3.12/encodings/utf_8.py"),
+		f("/usr/local/lib/python3.12/json/__init__.py"),
+		f("/usr/local/lib/python3.12/json/decoder.py"),
+		f("/usr/local/lib/python3.12/linecache.py"),
+		kept("/usr/local/lib/python3.12/os.py"),
+	}
+	tests := []struct {
+		name    string
+		entries []Entry
+		logs    string
+		want    []string // exact candidate set, in order
+		match   string   // match kind of want[0]
+	}{
+		{
+			name:    "unquoted path on a fatal line",
+			entries: []Entry{f("/app/startup.conf"), f("/app/other.conf"), f("/etc/startup.conf")},
+			logs:    "fatal: /app/startup.conf missing",
+			want:    []string{"/app/startup.conf", "/etc/startup.conf"},
+			match:   MatchQuoted,
+		},
+		{
+			name:    "unquoted path with trailing punctuation and line number",
+			entries: []Entry{f("/etc/app/conf.d/main.ini")},
+			logs:    "config file /etc/app/conf.d/main.ini: does not exist.",
+			want:    []string{"/etc/app/conf.d/main.ini"},
+			match:   MatchQuoted,
+		},
+		{
+			name:    "stdlib module named traceback",
+			entries: py,
+			logs:    "Traceback (most recent call last):\n  File \"/app/main.py\", line 3, in <module>\nModuleNotFoundError: No module named 'traceback'",
+			want: []string{
+				"/usr/local/lib/python3.12/traceback.py",
+				"/usr/local/lib/python3.12/__pycache__/traceback.cpython-312.pyc",
+			},
+			match: MatchSegment,
+		},
+		{
+			name:    "stdlib package named encodings",
+			entries: py,
+			logs:    "Fatal Python error: init_fs_encoding: failed to get the Python codec of the filesystem encoding\nModuleNotFoundError: No module named 'encodings'",
+			want:    []string{"/usr/local/lib/python3.12/encodings"},
+			match:   MatchBasename,
+		},
+		{
+			name:    "ImportError from a stdlib package",
+			entries: py,
+			logs:    "ImportError: cannot import name 'JSONDecodeError' from 'json' (unknown location)",
+			want:    []string{"/usr/local/lib/python3.12/json/__init__.py"},
+			match:   MatchSegment,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := Generate(tt.entries, tt.logs, Options{})
+			if gp := paths(got); !reflect.DeepEqual(gp, tt.want) {
+				t.Fatalf("got %v, want %v", gp, tt.want)
+			}
+			if got[0].Match != tt.match {
+				t.Errorf("%s: match %q, want %q", got[0].Path, got[0].Match, tt.match)
+			}
+		})
+	}
+}
+
+// Ordinary words, including the new error words and "traceback" outside an
+// import failure, still produce no candidates.
+func TestOrdinaryWordsStillIgnored(t *testing.T) {
+	entries := []Entry{
+		f("/usr/local/lib/python3.12/traceback.py"),
+		f("/usr/bin/missing"),
+		f("/usr/share/doc/fatal"),
+		f("/usr/lib/exists"),
+		f("/registry.example.com/v2"), // only reachable by misreading a URL
+	}
+	logs := strings.Join([]string{
+		"Traceback (most recent call last):",
+		"fatal: missing required argument",
+		"panic: connection refused",
+		"error: the record does not exist",
+		"error: GET https://registry.example.com/v2 failed",
+		"starting /usr/bin/missing", // not an error line
+	}, "\n")
+	if got := Generate(entries, logs, Options{}); len(got) != 0 {
+		t.Fatalf("want no candidates, got %v", paths(got))
+	}
+}
