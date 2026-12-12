@@ -6,6 +6,21 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- In Kubernetes mode the sensor took a profile's `image_ref` from the pod's
+  first container, not from the container it profiled. In a multi-container
+  pod whose first container is a sidecar (a mesh proxy injected first, a
+  logging agent), every container's profile carried the sidecar's image. The
+  image is now chosen by the profiled container's identity: its pod status
+  entry by container id, else its spec entry by the container name the
+  runtime reports, across regular, init and ephemeral containers. When
+  neither matches, a pod with one container still uses it and a pod with
+  several records no `image_ref` rather than a sibling's. The start's
+  `image_digest` already came from the same container (by id) and still
+  does, so the two always describe the same container. The schema is
+  unchanged.
+
 ## [0.2.19] - 2026-12-12
 
 ### Fixed

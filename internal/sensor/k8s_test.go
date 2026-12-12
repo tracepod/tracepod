@@ -2,6 +2,7 @@ package sensor
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -279,13 +280,111 @@ func TestK8sResolver_ResolveWorkloadImage(t *testing.T) {
 	rs := appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "web-rs",
 		OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "web"}}}}
 	r := newResolver(pod, rs)
-	dep, _, imageID, err := r.ResolveWorkloadImage(context.Background(), "prod", "web-1", "abc")
+	dep, _, imageID, err := r.ResolveWorkloadImage(context.Background(), "prod", "web-1", "abc", "app")
 	if err != nil || dep != "web" || imageID != "docker.io/library/nginx@sha256:2222" {
 		t.Errorf("ResolveWorkloadImage = (%q, %q, %v)", dep, imageID, err)
 	}
-	_, _, imageID, _ = r.ResolveWorkloadImage(context.Background(), "prod", "web-1", "other")
+	_, _, imageID, _ = r.ResolveWorkloadImage(context.Background(), "prod", "web-1", "other", "")
 	if imageID != "" {
 		t.Errorf("unlisted container: imageID %q", imageID)
 	}
 	var _ WorkloadImageResolver = r
+}
+
+// sidecarFirstPod is a Deployment pod whose first container is a sidecar
+// (as a mesh proxy injected ahead of the app is), with an init container.
+func sidecarFirstPod() corev1.Pod {
+	pod := makePod("prod", "web-1", "web-rs")
+	pod.Spec.InitContainers = []corev1.Container{{Name: "setup", Image: "busybox:1.36"}}
+	pod.Spec.Containers = []corev1.Container{
+		{Name: "proxy", Image: "example.org/mesh/proxy:1.0"},
+		{Name: "app", Image: "nginx:1.25-alpine"},
+	}
+	return pod
+}
+
+func withSidecarStatuses(pod corev1.Pod) corev1.Pod {
+	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{Name: "setup", ContainerID: "containerd://init1", Image: "docker.io/library/busybox:1.36", ImageID: "docker.io/library/busybox@sha256:" + strings.Repeat("3", 64)},
+	}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "proxy", ContainerID: "containerd://side1", Image: "example.org/mesh/proxy:1.0", ImageID: "example.org/mesh/proxy@sha256:" + strings.Repeat("1", 64)},
+		{Name: "app", ContainerID: "containerd://app1", Image: "docker.io/library/nginx:1.25-alpine", ImageID: "docker.io/library/nginx@sha256:" + strings.Repeat("2", 64)},
+	}
+	return pod
+}
+
+func TestK8sResolver_ResolveWorkloadImage_SidecarFirst(t *testing.T) {
+	rs := makeRS("prod", "web-rs", "web")
+	cases := []struct {
+		name               string
+		pod                corev1.Pod
+		containerID, cname string
+		wantRef, wantID    string
+	}{
+		{"status lists the app: matched by id", withSidecarStatuses(sidecarFirstPod()), "app1", "app",
+			"docker.io/library/nginx:1.25-alpine", "docker.io/library/nginx@sha256:" + strings.Repeat("2", 64)},
+		{"matched by id without a name", withSidecarStatuses(sidecarFirstPod()), "app1", "",
+			"docker.io/library/nginx:1.25-alpine", "docker.io/library/nginx@sha256:" + strings.Repeat("2", 64)},
+		{"sidecar profiled: its own image", withSidecarStatuses(sidecarFirstPod()), "side1", "proxy",
+			"example.org/mesh/proxy:1.0", "example.org/mesh/proxy@sha256:" + strings.Repeat("1", 64)},
+		{"status empty at start: matched by name from the spec", sidecarFirstPod(), "app1", "app",
+			"nginx:1.25-alpine", ""},
+		{"init container by id", withSidecarStatuses(sidecarFirstPod()), "init1", "setup",
+			"docker.io/library/busybox:1.36", "docker.io/library/busybox@sha256:" + strings.Repeat("3", 64)},
+		{"init container by name before status", sidecarFirstPod(), "init1", "setup", "busybox:1.36", ""},
+		{"unknown container in a multi-container pod: no image, never the first", sidecarFirstPod(), "zzz", "", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newResolver(tc.pod, rs)
+			dep, ref, id, err := r.ResolveWorkloadImage(context.Background(), "prod", "web-1", tc.containerID, tc.cname)
+			if err != nil || dep != "web" {
+				t.Fatalf("dep=%q err=%v", dep, err)
+			}
+			if ref != tc.wantRef || id != tc.wantID {
+				t.Errorf("got ref=%q imageID=%q, want ref=%q imageID=%q", ref, id, tc.wantRef, tc.wantID)
+			}
+		})
+	}
+}
+
+// A restarted container's new id is not in the status yet while the status
+// still lists the previous instance under the same name: the imageID is only
+// taken by id, so it never belongs to the previous instance.
+func TestK8sResolver_ResolveWorkloadImage_RestartNotYetReported(t *testing.T) {
+	r := newResolver(withSidecarStatuses(sidecarFirstPod()), makeRS("prod", "web-rs", "web"))
+	_, ref, id, err := r.ResolveWorkloadImage(context.Background(), "prod", "web-1", "app2", "app")
+	if err != nil || ref != "nginx:1.25-alpine" || id != "" {
+		t.Errorf("got ref=%q imageID=%q err=%v", ref, id, err)
+	}
+}
+
+func TestImageRefForContainer_EphemeralAndSingle(t *testing.T) {
+	pod := sidecarFirstPod()
+	pod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debugger", Image: "busybox:1.37"}}}
+	if got := ImageRefForContainer(&pod, "eph1", "debugger"); got != "busybox:1.37" {
+		t.Errorf("ephemeral by name = %q", got)
+	}
+	pod.Status.EphemeralContainerStatuses = []corev1.ContainerStatus{{Name: "debugger", ContainerID: "containerd://eph1", Image: "docker.io/library/busybox:1.37"}}
+	if got := ImageRefForContainer(&pod, "eph1", ""); got != "docker.io/library/busybox:1.37" {
+		t.Errorf("ephemeral by id = %q", got)
+	}
+	if got := ImageRefForContainer(&pod, "", ""); got != "" {
+		t.Errorf("no identity in a multi-container pod = %q, want empty", got)
+	}
+	single := makePod("prod", "one", "rs")
+	if got := ImageRefForContainer(&single, "", ""); got != "nginx:1.25-alpine" {
+		t.Errorf("single container without identity = %q", got)
+	}
+}
+
+// ResolveWorkload has no container identity: it never returns the first
+// container's image for a multi-container pod.
+func TestWorkloadResolver_SidecarFirst_NoIdentity(t *testing.T) {
+	r := newResolver(withSidecarStatuses(sidecarFirstPod()), makeRS("prod", "web-rs", "web"))
+	dep, ref, err := r.ResolveWorkload(context.Background(), "prod", "web-1")
+	if err != nil || dep != "web" || ref != "" {
+		t.Errorf("got dep=%q ref=%q err=%v", dep, ref, err)
+	}
 }

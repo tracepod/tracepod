@@ -41,6 +41,10 @@ type StartInfo struct {
 	// ReplicaSet) reliably exist, so the stop path can POST without a live K8s
 	// lookup that races pod/RS garbage collection (OSS-5). Empty in non-K8s runs.
 	Pod PodMeta
+	// ContainerName is the container's name within its pod (from NRI). With
+	// ContainerID it identifies which of the pod's containers this start is,
+	// so its image is never taken from a sibling (e.g. a sidecar).
+	ContainerName string
 	// ImageDigest and ImageDigestKind identify the image this start runs, from
 	// the NRI container image (schema v6). Empty when the runtime does not
 	// report it (older runtimes, restored containers) or reports a malformed
@@ -339,6 +343,7 @@ func (p *Plugin) adopt(ctr *api.Container, cgPath string, alreadyRunning bool, p
 			ProcessAlreadyRunning: alreadyRunning,
 			AdoptionMode:          mode,
 			Pod:                   pod,
+			ContainerName:         ctr.GetName(),
 			ImageDigest:           imgDigest,
 			ImageDigestKind:       imgKind,
 		})

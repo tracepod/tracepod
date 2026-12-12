@@ -29,7 +29,7 @@ type imageResolver struct {
 	resolves     int
 }
 
-func (f *imageResolver) ResolveWorkloadImage(ctx context.Context, ns, pod, _ string) (string, string, string, error) {
+func (f *imageResolver) ResolveWorkloadImage(ctx context.Context, ns, pod, _, _ string) (string, string, string, error) {
 	dep, ref, err := f.ResolveWorkload(ctx, ns, pod)
 	f.imu.Lock()
 	defer f.imu.Unlock()

@@ -36,6 +36,7 @@ func TestPlugin_StartInfoImageDigest(t *testing.T) {
 			p := container.NewPlugin(&mockAllower{}, func(si container.StartInfo) { got = append(got, si) }, nil)
 			ctr := makeContainer("img-ctr", "/")
 			ctr.Image = c.image
+			ctr.Name = "app"
 			createAndStart(t, p, ctr)
 			if len(got) != 1 {
 				t.Fatalf("onStart calls = %d, want 1", len(got))
@@ -43,6 +44,9 @@ func TestPlugin_StartInfoImageDigest(t *testing.T) {
 			if got[0].ImageDigest != c.wantD || got[0].ImageDigestKind != c.wantKind {
 				t.Errorf("StartInfo digest = (%q, %q), want (%q, %q)",
 					got[0].ImageDigest, got[0].ImageDigestKind, c.wantD, c.wantKind)
+			}
+			if got[0].ContainerName != ctr.Name || ctr.Name == "" {
+				t.Errorf("StartInfo.ContainerName = %q, want the NRI container name %q", got[0].ContainerName, ctr.Name)
 			}
 		})
 	}
