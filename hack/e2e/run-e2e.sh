@@ -283,11 +283,27 @@ fi
 # by_stage), and nothing listed not_instrumented. A nonzero total here would be a
 # real regression in drain throughput, not a flaky test.
 if command -v jq >/dev/null 2>&1; then
-  info "Phase 5b: asserting schema v6 shape on ${MANIFEST}"
+  info "Phase 5b: asserting schema v7 shape on ${MANIFEST}"
   VER=$(jq -r '.schema_version' "$MANIFEST")
-  if [ "$VER" != "6" ]; then
-    fail "schema_version=${VER}, want integer 6"; exit 1
+  if [ "$VER" != "7" ]; then
+    fail "schema_version=${VER}, want integer 7"; exit 1
   fi
+
+  # v7: the container's name within its pod, from the runtime (NRI). The
+  # deployment was created with `kubectl create deployment`, which names its
+  # one container after the image ("nginx"). container_kind comes from the pod
+  # spec and is only known when the sensor reads the pod (DaemonSet mode with
+  # a controller URL); when present it must say "container".
+  CN=$(jq -r '.container_name // "missing"' "$MANIFEST")
+  if [ "$CN" != "nginx" ]; then
+    fail "container_name=${CN}, want nginx"; exit 1
+  fi
+  CK=$(jq -r '.container_kind // ""' "$MANIFEST")
+  case "$CK" in
+    ""|container) ;;
+    *) fail "container_kind=${CK}, want container or omitted"; exit 1 ;;
+  esac
+  info "container_name=${CN} container_kind=${CK:-omitted}"
 
   # v5: adoption provenance. This run stops the container via NRI StopContainer,
   # so the sensor must report the start-anchored mode — anything else means the
@@ -360,7 +376,7 @@ if command -v jq >/dev/null 2>&1; then
   STAGES=$(jq -r '.event_loss.by_stage | keys | length' "$MANIFEST")
   info "event_loss.total=${LOSS_TOTAL} across ${STAGES} hard stage(s); tolerated.path_read_failed=${PR}"
 else
-  warn "jq not found — skipping schema v6 shape assertions"
+  warn "jq not found — skipping schema v7 shape assertions"
 fi
 
 # ── Phase 6: harden build ──────────────────────────────────────────────────────

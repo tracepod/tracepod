@@ -15,7 +15,8 @@ This directory holds the formal JSON Schema for each published version:
 | [`v3.schema.json`](v3.schema.json) | 3 | legacy (retained; revised in place 2026-06-11, see note) | integer `3` |
 | [`v4.schema.json`](v4.schema.json) | 4 | legacy (retained) | integer `4` |
 | [`v5.schema.json`](v5.schema.json) | 5 | legacy (retained) | integer `5` |
-| [`v6.schema.json`](v6.schema.json) | 6 | **current** | integer `6` |
+| [`v6.schema.json`](v6.schema.json) | 6 | legacy (retained) | integer `6` |
+| [`v7.schema.json`](v7.schema.json) | 7 | **current** | integer `7` |
 
 > **v4 (2026-07-06).** Adds the `s` access mode — stat-family existence checks
 > captured by the `vfs_fstatat` kprobe, emitted only when the sensor runs with
@@ -54,6 +55,14 @@ This directory holds the formal JSON Schema for each published version:
 > digest, and consumers treat a missing value as unknown. No v5 field
 > semantics changed; a v5 document is a valid v6 document apart from the
 > `schema_version` const.
+
+> **v7 (2026-12-12).** Adds the optional top-level `container_name` and
+> `container_kind`. A pod can run several containers under one workload (an
+> app next to a mesh proxy or a logging agent), and each is profiled
+> separately, so a profile needs both to say which container it describes.
+> Both are omitted when unknown, and consumers treat a missing value as
+> unknown. No v6 field semantics changed; a v6 document is a valid v7
+> document apart from the `schema_version` const.
 
 ## Versioning policy
 
@@ -102,15 +111,17 @@ field is absent entirely. Consumers should:
 - Not attempt to upgrade v1 documents in place; re-profile under the current
   sensor to obtain a v2 document.
 
-## Current (v6) field reference
+## Current (v7) field reference
 
 Top-level object:
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `schema_version` | integer | Always `6`. |
+| `schema_version` | integer | Always `7`. |
 | `container_id` | string | Runtime container ID profiled. |
-| `image_ref` | string | OCI image ref; omitted when unresolved (standalone mode). |
+| `image_ref` | string | OCI image ref of the profiled container (not of a sibling in the same pod); omitted when unresolved (standalone mode). |
+| `container_name` | string | **v7** — the container's name within its pod; omitted when unknown. See [Container identity](#container-identity-v7). |
+| `container_kind` | string | **v7** — `container`, `init` or `ephemeral`; omitted when unknown. See [Container identity](#container-identity-v7). |
 | `profile_start` | RFC 3339 | Aggregator creation time (first witnessed start). |
 | `profile_end` | RFC 3339 | Snapshot time (container stop). |
 | `coverage` | object | R2 markers; always present (`adoption_mode` since v5). |
@@ -163,6 +174,32 @@ profile and should be scored as such — it does **not** mean the profile is
 invalid, only that the startup window is unverified.
 
 The sensor **records** these signals; it does **not** score or interpret them.
+
+### Container identity (v7)
+
+One profile describes one container. `container_name` and `container_kind`
+say which of its pod's containers that is.
+
+- `container_name` is the name the container runtime reports for it over NRI,
+  which is the Kubernetes container name (`spec.containers[].name` and the
+  like). It is known from the start, so every snapshot carries it. It is
+  omitted for a container watched without NRI (`--cgroup-path`).
+- `container_kind` is the pod spec list the container comes from:
+
+  | Value | Pod spec list | Notes |
+  |-------|---------------|-------|
+  | `container` | `spec.containers` | A regular container of the workload's template. |
+  | `init` | `spec.initContainers` | Includes sidecar init containers (`restartPolicy: Always`). |
+  | `ephemeral` | `spec.ephemeralContainers` | Added to a running pod, e.g. by `kubectl debug`. It is not part of the workload's template and its image is a debugging tool, so a consumer building an image for the workload should leave it out. |
+
+  The sensor learns it from the pod read it already makes in DaemonSet mode
+  (`--controller-url`): the status entry with this container id, else the spec
+  entry with this name. It is omitted in standalone mode and when the pod
+  read fails.
+
+A consumer that merges the profiles of a workload should group them by
+`container_name` (for example to choose which container's files and image to
+use). Profiles from sensors older than v7 carry neither field.
 
 ### `container_starts` (R3 — restart markers)
 

@@ -52,6 +52,10 @@ var publishedSchemaHashes = map[string]string{
 	// image_digest_kind (the image each witnessed start ran). Additive; no v5
 	// field semantics changed.
 	"v6.schema.json": "6295f4b1f8a439dff602eb2978eaba7b11cdb023ae10e6e5364afe0987a85383",
+	// v7 (2026-12-12): adds the optional top-level container_name and
+	// container_kind (which of the pod's containers a profile describes).
+	// Additive; no v6 field semantics changed.
+	"v7.schema.json": "1d50454bcc8749d786aa570f7678a5253f77515bcb8bb53815efc0b182359249",
 }
 
 const schemaDir = "../docs/profile-schema"

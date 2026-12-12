@@ -9,6 +9,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+
+	"github.com/tracepod/tracepod/manifest"
 )
 
 // WorkloadResolver resolves a pod (namespace, name) to its owning workload name
@@ -70,19 +72,33 @@ func (r *k8sResolver) ResolveWorkload(ctx context.Context, namespace, podName st
 	return r.workloadForPod(ctx, pod, ImageRefForContainer(pod, "", ""))
 }
 
-// ResolveWorkloadImage implements WorkloadImageResolver: the owning workload,
-// plus the image ref and imageID of the profiled container, all from one pod
+// ResolvedContainer is what one pod read says about a profiled container.
+type ResolvedContainer struct {
+	// Workload is the owning Deployment or StatefulSet ("" when untracked).
+	Workload string
+	// ImageRef is the container's image reference (see ImageRefForContainer).
+	ImageRef string
+	// ImageID is containerStatuses[].imageID of this container id ("" until
+	// the kubelet reports it; see ImageIDForContainer).
+	ImageID string
+	// Kind is the pod spec list the container comes from ("" when unknown).
+	Kind manifest.ContainerKind
+}
+
+// ResolveContainer implements WorkloadImageResolver: the owning workload, plus
+// the image ref, imageID and kind of the profiled container, all from one pod
 // read. The imageID comes only from the status entry of containerID ("" when
 // the kubelet has not reported it yet), so it never belongs to a sibling or
 // to an earlier instance of the same container.
-func (r *k8sResolver) ResolveWorkloadImage(ctx context.Context, namespace, podName, containerID, containerName string) (string, string, string, error) {
+func (r *k8sResolver) ResolveContainer(ctx context.Context, namespace, podName, containerID, containerName string) (ResolvedContainer, error) {
 	pod, err := r.client.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
 	if err != nil {
-		return "", "", "", fmt.Errorf("get pod %s/%s: %w", namespace, podName, err)
+		return ResolvedContainer{}, fmt.Errorf("get pod %s/%s: %w", namespace, podName, err)
 	}
-	imageID := ImageIDForContainer(pod, containerID)
-	dep, imageRef, err := r.workloadForPod(ctx, pod, ImageRefForContainer(pod, containerID, containerName))
-	return dep, imageRef, imageID, err
+	ref, kind := containerForPod(pod, containerID, containerName)
+	rc := ResolvedContainer{ImageID: ImageIDForContainer(pod, containerID), Kind: kind}
+	rc.Workload, rc.ImageRef, err = r.workloadForPod(ctx, pod, ref)
+	return rc, err
 }
 
 // ImageRefForContainer returns the image ref of one container of pod, chosen
@@ -98,77 +114,98 @@ func (r *k8sResolver) ResolveWorkloadImage(ctx context.Context, namespace, podNa
 //
 // Otherwise it returns "": no image is better than a sibling's image.
 func ImageRefForContainer(pod *corev1.Pod, containerID, containerName string) string {
+	ref, _ := containerForPod(pod, containerID, containerName)
+	return ref
+}
+
+// ContainerKindForContainer returns which pod spec list the container comes
+// from, by the same identity rules as ImageRefForContainer ("" when neither
+// matches and the pod has more than one container).
+func ContainerKindForContainer(pod *corev1.Pod, containerID, containerName string) manifest.ContainerKind {
+	_, kind := containerForPod(pod, containerID, containerName)
+	return kind
+}
+
+// containerForPod applies the ImageRefForContainer rules and returns the
+// image ref and kind of the container they select.
+func containerForPod(pod *corev1.Pod, containerID, containerName string) (string, manifest.ContainerKind) {
 	if pod == nil {
-		return ""
+		return "", ""
 	}
-	if cs, ok := statusForContainer(pod, containerID); ok {
+	if cs, kind, ok := statusForContainer(pod, containerID); ok {
 		if cs.Image != "" {
-			return cs.Image
+			return cs.Image, kind
 		}
-		if img := specImage(pod, cs.Name); img != "" {
-			return img
+		if img, _ := specImage(pod, cs.Name); img != "" {
+			return img, kind
 		}
+		return "", kind
 	}
-	if img := specImage(pod, containerName); img != "" {
-		return img
+	if img, kind := specImage(pod, containerName); kind != "" {
+		return img, kind
 	}
 	if len(pod.Spec.Containers) == 1 && len(pod.Spec.InitContainers) == 0 && len(pod.Spec.EphemeralContainers) == 0 {
 		if len(pod.Status.ContainerStatuses) == 1 && pod.Status.ContainerStatuses[0].Image != "" {
-			return pod.Status.ContainerStatuses[0].Image
+			return pod.Status.ContainerStatuses[0].Image, manifest.ContainerKindRegular
 		}
-		return pod.Spec.Containers[0].Image
+		return pod.Spec.Containers[0].Image, manifest.ContainerKindRegular
 	}
-	return ""
+	return "", ""
 }
 
-// specImage returns the declared image of the container named name (regular,
-// init or ephemeral; names are unique across the three in a pod), or "".
-func specImage(pod *corev1.Pod, name string) string {
+// specImage returns the declared image and kind of the container named name
+// (regular, init or ephemeral; names are unique across the three in a pod),
+// or ("", "") when the spec has no such container.
+func specImage(pod *corev1.Pod, name string) (string, manifest.ContainerKind) {
 	if name == "" {
-		return ""
+		return "", ""
 	}
 	for _, c := range pod.Spec.Containers {
 		if c.Name == name {
-			return c.Image
+			return c.Image, manifest.ContainerKindRegular
 		}
 	}
 	for _, c := range pod.Spec.InitContainers {
 		if c.Name == name {
-			return c.Image
+			return c.Image, manifest.ContainerKindInit
 		}
 	}
 	for _, c := range pod.Spec.EphemeralContainers {
 		if c.Name == name {
-			return c.Image
+			return c.Image, manifest.ContainerKindEphemeral
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // statusForContainer returns the status entry (regular, init or ephemeral)
-// of the container with runtime id containerID. Status container ids carry a
-// runtime scheme ("containerd://<id>"); only the part after "://" is compared.
-func statusForContainer(pod *corev1.Pod, containerID string) (corev1.ContainerStatus, bool) {
+// of the container with runtime id containerID, and the kind of the list it
+// is in. Status container ids carry a runtime scheme ("containerd://<id>");
+// only the part after "://" is compared.
+func statusForContainer(pod *corev1.Pod, containerID string) (corev1.ContainerStatus, manifest.ContainerKind, bool) {
 	if pod == nil || containerID == "" {
-		return corev1.ContainerStatus{}, false
+		return corev1.ContainerStatus{}, "", false
 	}
-	lists := [][]corev1.ContainerStatus{
-		pod.Status.ContainerStatuses,
-		pod.Status.InitContainerStatuses,
-		pod.Status.EphemeralContainerStatuses,
+	lists := []struct {
+		kind     manifest.ContainerKind
+		statuses []corev1.ContainerStatus
+	}{
+		{manifest.ContainerKindRegular, pod.Status.ContainerStatuses},
+		{manifest.ContainerKindInit, pod.Status.InitContainerStatuses},
+		{manifest.ContainerKindEphemeral, pod.Status.EphemeralContainerStatuses},
 	}
-	for _, statuses := range lists {
-		for _, cs := range statuses {
+	for _, l := range lists {
+		for _, cs := range l.statuses {
 			id := cs.ContainerID
 			if i := strings.Index(id, "://"); i >= 0 {
 				id = id[i+3:]
 			}
 			if id == containerID {
-				return cs, true
+				return cs, l.kind, true
 			}
 		}
 	}
-	return corev1.ContainerStatus{}, false
+	return corev1.ContainerStatus{}, "", false
 }
 
 // workloadForPod resolves the owning workload of an already-fetched pod and
@@ -209,14 +246,15 @@ func (r *k8sResolver) ResolveDeployment(ctx context.Context, namespace, podName 
 }
 
 // WorkloadImageResolver is a WorkloadResolver that also returns, from the
-// same pod read, the imageID the pod status reports for one container (see
-// ContainerImageResolver). The start-time resolve uses it so learning the
-// image digest usually costs no extra API call.
+// same pod read, what the pod says about one container: its image ref, the
+// imageID the pod status reports for it (see ContainerImageResolver) and its
+// kind. The start-time resolve uses it so learning the image digest usually
+// costs no extra API call.
 //
-// containerID and containerName identify the profiled container; imageRef and
-// imageID both belong to it (see ImageRefForContainer, ImageIDForContainer).
+// containerID and containerName identify the profiled container; every field
+// of the result belongs to it (see ImageRefForContainer, ImageIDForContainer).
 type WorkloadImageResolver interface {
-	ResolveWorkloadImage(ctx context.Context, namespace, podName, containerID, containerName string) (workloadName, imageRef, imageID string, err error)
+	ResolveContainer(ctx context.Context, namespace, podName, containerID, containerName string) (ResolvedContainer, error)
 }
 
 // ContainerImageResolver looks up the image a running container uses, from
@@ -244,6 +282,6 @@ func (r *k8sResolver) ContainerImageID(ctx context.Context, namespace, podName, 
 // that container (yet). Status container ids carry a runtime scheme
 // ("containerd://<id>"); only the part after "://" is compared.
 func ImageIDForContainer(pod *corev1.Pod, containerID string) string {
-	cs, _ := statusForContainer(pod, containerID)
+	cs, _, _ := statusForContainer(pod, containerID)
 	return cs.ImageID
 }

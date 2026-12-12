@@ -13,7 +13,7 @@
 #      terminal one.
 #   3. a two-container pod whose FIRST container is a busybox sidecar: each
 #      container's profile carries its own image_ref (nginx for the app, not
-#      the sidecar's busybox).
+#      the sidecar's busybox), container_name and container_kind (schema v7).
 #
 # Usage:
 #   bash hack/e2e/run-snapshot-e2e.sh [--keep-cluster]
@@ -97,6 +97,8 @@ class H(BaseHTTPRequestHandler):
                 "terminal": m.get("profile_terminal"),
                 "files": len(m.get("files") or {}),
                 "image_ref": m.get("image_ref"),
+                "container_name": m.get("container_name"),
+                "container_kind": m.get("container_kind"),
             }
             with open(LOG, "a") as f:
                 f.write(json.dumps(rec) + "\n")
@@ -249,17 +251,22 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 SC=$(posts_for sidecar-first)
-echo "${SC}" | jq -c '.[] | {terminal, container_id: (.container_id[0:12]), image_ref}'
+echo "${SC}" | jq -c '.[] | {terminal, container_id: (.container_id[0:12]), image_ref, container_name, container_kind}'
 for want in "app:nginx" "log-agent:busybox"; do
   name=${want%%:*}; repo=${want#*:}
   id=$(echo "${IDS}" | jq -r --arg n "${name}" 'to_entries[] | select(.value==$n) | .key')
   [ -n "${id}" ] || { fail "no container id for ${name}"; exit 1; }
-  ref=$(echo "${SC}" | jq -r --arg id "${id}" '[.[] | select(.container_id==$id and .terminal==true)][0].image_ref // ""')
+  post=$(echo "${SC}" | jq -c --arg id "${id}" '[.[] | select(.container_id==$id and .terminal==true)][0] // {}')
+  ref=$(echo "${post}" | jq -r '.image_ref // ""')
   case "${ref}" in
     *"${repo}"*) info "${name}: image_ref=${ref}" ;;
     *) fail "${name}: image_ref=\"${ref}\", want the ${repo} image"; exit 1 ;;
   esac
+  cn=$(echo "${post}" | jq -r '.container_name // ""')
+  ck=$(echo "${post}" | jq -r '.container_kind // ""')
+  [ "${cn}" = "${name}" ] || { fail "${name}: container_name=\"${cn}\", want ${name}"; exit 1; }
+  [ "${ck}" = "container" ] || { fail "${name}: container_kind=\"${ck}\", want container"; exit 1; }
 done
-info "scenario 3 OK: each container's profile carries its own image"
+info "scenario 3 OK: each container's profile carries its own image, name and kind"
 
 info "PASS"
