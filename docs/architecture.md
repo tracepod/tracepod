@@ -55,9 +55,9 @@ container a second time.
 The three kprobes are:
 
 - **`kprobe/do_sys_openat2`** — fires on every file open. The raw user-space path string is
-  captured. Absolute paths are passed through directly; relative paths (e.g. `app.rb` opened
-  via `openat(AT_FDCWD, ...)`) are resolved to absolute paths in userspace via CWD resolution
-  (see below).
+  captured. Absolute paths are passed through directly; for relative paths (e.g. `app.rb`
+  opened via `openat(AT_FDCWD, ...)`, or `ca-certificates.list` via `openat(dirfd, ...)`)
+  the directory they are relative to is resolved in the kernel (see below).
 - **`kprobe/security_bprm_check`** — fires after `prepare_binprm()` has fully populated
   `linux_binprm`. Captures both the binary path and the shebang interpreter path (e.g.
   `/usr/bin/python3` for a `#!/usr/bin/python3` script). For native ELF binaries, both
@@ -67,16 +67,32 @@ The three kprobes are:
   kprobe context. The userspace handler correlates the basename against full paths already
   recorded by the openat probe — the dynamic linker always opens a file before mapping it.
 
-### CWD-relative path resolution
+### Relative path resolution
 
-`bpf_get_current_pid_tgid()` returns PIDs in the kernel's outermost PID namespace. In
-production Kubernetes the sensor's `/proc` uses that same namespace, so resolving
-`/proc/<bpf_pid>/cwd` works directly.
+Relative paths are resolved **in the kernel, at syscall time**. When the
+filename an `openat`/`openat2`/`fstatat` call passes is relative (or `openat2` uses
+`RESOLVE_IN_ROOT`), the probe resolves the directory it is relative to — the dirfd's
+open file, or the task's cwd for `AT_FDCWD` — by walking `dentry->d_parent` and crossing
+mounts through `struct mount` up to the task's root (`fs->root`), with CO-RE reads under
+`bpf_loop()` (`resolve_base` in `internal/probe/openat.c`). Stopping at the task's root
+makes the result container-relative, like the absolute paths the probe captures. The base
+directory travels in the event's `interp` field (otherwise unused for opens and stats) and
+userspace joins it with the relative string (`ringbuf.JoinBase`). The relative part is kept
+as the caller named it (symlinks in it unresolved); the base is the directory's canonical
+path, as `/proc/<pid>/cwd` shows it (e.g. `chdir("/bin")` on a merged-/usr image gives
+`/usr/bin`).
 
-In nested environments (e.g. kind-in-Lima VM), the sensor's `/proc` shows kind-node PIDs
-while BPF reports Lima VM PIDs. When the direct readlink fails, the fallback reads
-`<cgroupFSPath>/cgroup.procs` to obtain a locally-visible PID, then reads its `/proc` cwd
-entry. The cgroupfs path is supplied by the NRI `onStart` callback.
+Limits: a base directory longer than 255 bytes or deeper than 32 components, or a kernel
+read fault during the walk, drops the event and counts it in the tolerated
+`path_read_failed` stage. A base outside the task's root (a dirfd opened before a
+`pivot_root`/`chroot`, as a runtime's init process holds) is not a container path and is
+dropped without being counted as loss. The walk is lockless: a concurrent rename of an
+ancestor directory can produce a torn path for that one event.
+
+Earlier versions resolved relative paths in userspace from `/proc/<pid>/cwd` when the event
+was consumed. That ignored the dirfd entirely and raced with the process (it may have
+changed directory or exited), recording wrong paths such as `/5`, `/self/setgroups` or
+`/APKINDEX.*.tar.gz`.
 
 ## Manifest
 

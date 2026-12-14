@@ -379,6 +379,74 @@ else
   warn "jq not found — skipping schema v7 shape assertions"
 fi
 
+# ── Phase 5c: relative-path resolution ─────────────────────────────────────────
+# A file opened relative to a directory — openat(dirfd, "rel") or
+# chdir(dir) + open("rel") — must be recorded under its real absolute path,
+# never as "/rel". hack/e2e/relpath opens its targets ONLY through relative
+# paths (they are created under a staging dir that is then renamed), so the
+# profile must list them under /srv/tp-relpath and nowhere else.
+# run-e2e-al2023.sh overlays only this script on an archived --ref; an older
+# ref has neither the fixture nor the fix, so the phase is skipped there.
+if [ ! -d "${REPO_ROOT}/hack/e2e/relpath" ]; then
+  warn "Phase 5c: hack/e2e/relpath not in this checkout — skipping relative-path checks"
+else
+  info "Phase 5c: relative-path resolution (openat dirfd + chdir)"
+  RELPATH_DIR="$(mktemp -d /tmp/tp-relpath-img.XXXXXX)"
+  (cd "${REPO_ROOT}" && CGO_ENABLED=0 go build -o "${RELPATH_DIR}/relpath" ./hack/e2e/relpath)
+  printf 'FROM scratch\nCOPY relpath /relpath\nENTRYPOINT ["/relpath", "3s"]\n' > "${RELPATH_DIR}/Dockerfile"
+  docker build -q -t tp-relpath:e2e "${RELPATH_DIR}" >/dev/null
+  rm -rf "${RELPATH_DIR}"
+  kind load docker-image tp-relpath:e2e --name "${CLUSTER_NAME}"
+
+  kubectl run relpath-e2e --image=tp-relpath:e2e --image-pull-policy=Never --restart=Never
+  RELPATH_CID=""
+  for _ in $(seq 1 60); do
+    PHASE=$(kubectl get pod relpath-e2e -o jsonpath='{.status.phase}' 2>/dev/null || true)
+    if [ "${PHASE}" = "Succeeded" ] || [ "${PHASE}" = "Failed" ]; then
+      RELPATH_CID=$(kubectl get pod relpath-e2e -o jsonpath='{.status.containerStatuses[0].containerID}' | sed 's#^containerd://##')
+      break
+    fi
+    sleep 2
+  done
+  if [ "${PHASE:-}" != "Succeeded" ] || [ -z "${RELPATH_CID}" ]; then
+    fail "relpath-e2e pod did not succeed (phase=${PHASE:-unknown})"
+    kubectl logs relpath-e2e 2>/dev/null || true
+    exit 1
+  fi
+  RELPATH_MANIFEST="${PROFILE_DIR}/${RELPATH_CID}/files.json"
+  for _ in $(seq 1 30); do
+    [ -f "${RELPATH_MANIFEST}" ] && break
+    sleep 2
+  done
+  if [ ! -f "${RELPATH_MANIFEST}" ]; then
+    fail "relpath manifest not found at ${RELPATH_MANIFEST}"; exit 1
+  fi
+  # Paths are JSON object keys under .files; grep keeps this jq-free.
+  RELPATH_KEYS=$(grep -oE '"/[^"]*"[[:space:]]*:' "${RELPATH_MANIFEST}" | sed -E 's/^"//; s/"[[:space:]]*:$//')
+  for want in /srv/tp-relpath/dirfd/sub/target-dirfd /srv/tp-relpath/cwd/target-cwd /srv/tp-relpath/cwd/target-dotdot; do
+    if ! grep -qxF "${want}" <<<"${RELPATH_KEYS}"; then
+      fail "relpath manifest is missing ${want} (relative open recorded under the wrong path?)"
+      grep -F 'target-' <<<"${RELPATH_KEYS}" >&2 || true
+      exit 1
+    fi
+  done
+  BOGUS=$(grep -F 'target-' <<<"${RELPATH_KEYS}" | grep -vE '^/srv/tp-relpath(\.staging)?/' || true)
+  if [ -n "${BOGUS}" ]; then
+    fail "relpath manifest has target paths outside /srv/tp-relpath: ${BOGUS}"; exit 1
+  fi
+  kubectl delete pod relpath-e2e --wait=false >/dev/null 2>&1 || true
+  info "relative opens recorded under their absolute paths"
+
+  # The nginx profile must not carry "/<relative>" entries either: these are
+  # what dirfd-relative opens (container runtime init via /proc, apk via its
+  # cache dir) looked like when the base directory was not resolved.
+  NGINX_BOGUS=$(grep -oE '"/[^"]*"[[:space:]]*:' "${MANIFEST}" | sed -E 's/^"//; s/"[[:space:]]*:$//' \
+    | grep -E '^/[0-9]+$|^/(self|thread-self)(/|$)|^/APKINDEX|^/ca-certificates\.list$' || true)
+  if [ -n "${NGINX_BOGUS}" ]; then
+    fail "nginx manifest has unresolved relative paths: ${NGINX_BOGUS}"; exit 1
+  fi
+fi
+
 # ── Phase 6: harden build ──────────────────────────────────────────────────────
 info "Phase 6: building hardened nginx image"
 

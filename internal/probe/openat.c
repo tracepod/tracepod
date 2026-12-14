@@ -25,7 +25,10 @@ struct event {
 	__u64 flags_or_prot;     /* offset  16 — openat: open_how.flags; mmap: vm_flags; execve: 0 */
 	char  comm[TASK_COMM_LEN];    /* offset  24 */
 	char  filename[NAME_MAX + 1]; /* offset  40 — binary path for execve/mmap; opened path for openat */
-	char  interp[NAME_MAX + 1];   /* offset 296 — execve: script interpreter path; else empty */
+	char  interp[NAME_MAX + 1];   /* offset 296 — execve: script interpreter path;
+	                               * openat/stat with a relative filename: the absolute
+	                               * base directory it is relative to (resolve_base);
+	                               * else empty */
 	/* total: 552 bytes */
 };
 
@@ -55,9 +58,22 @@ struct {
  * Both are counted in-kernel — userspace never sees a reservation that never
  * happened, nor a discard the kernel performed. Keep these indices in sync with
  * the Go reader in probe.go (lossStatIndex). */
-#define STAT_RESERVE_FAILED   0
-#define STAT_PATH_READ_FAILED 1
-#define STAT_MAX              2
+#define STAT_RESERVE_FAILED       0
+#define STAT_PATH_READ_FAILED     1
+/* STAT_BASE_RESOLVE_FAILED — a relative openat/stat path whose base directory
+ * (the dirfd's directory, or the cwd for AT_FDCWD) could not be resolved
+ * in-kernel: the dentry walk was too deep, the base path did not fit, or a
+ * kernel read faulted. The event is discarded rather than recorded under a
+ * wrong path. Userspace folds it into the same TOLERATED path_read_failed
+ * stage: in both cases a file open went unidentified.
+ * STAT_BASE_OUTSIDE_ROOT — the base directory is not reachable from the
+ * calling task's root (e.g. a dirfd opened before a pivot_root/chroot, as a
+ * container runtime's init does). Such a path is not a file of the container
+ * filesystem, so it is dropped as a deliberate filter and NOT reported as
+ * loss; the slot exists for diagnostics (bpftool map dump). */
+#define STAT_BASE_RESOLVE_FAILED  2
+#define STAT_BASE_OUTSIDE_ROOT    3
+#define STAT_MAX                  4
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -75,6 +91,261 @@ static __always_inline void stat_inc(__u32 idx)
 		(*c)++;
 }
 
+/* ── Relative-path base resolution ────────────────────────────────────────────
+ *
+ * openat(dirfd, "rel") and openat(AT_FDCWD, "rel") name a file relative to a
+ * directory the kernel already holds: the dirfd's open file, or the task's
+ * cwd. That directory is resolved HERE, synchronously in the syscall, by
+ * walking dentry->d_parent (crossing mounts via struct mount) up to the
+ * task's root (fs->root). Stopping at the task's root makes the result
+ * container-relative, exactly like the absolute paths the probe captures.
+ * Resolving later in userspace from /proc/<pid>/cwd or /proc/<pid>/fd/<n>
+ * is racy (the process may have changed directory, closed or reused the fd,
+ * exec'd or exited by the time the ring buffer is drained) and recorded
+ * wrong paths such as "/5" or "/APKINDEX.tar.gz".
+ *
+ * bpf_d_path() is not used: it is not allowed in kprobe programs. The walk is
+ * lockless (like every BPF path walker); a concurrent rename of an ancestor
+ * directory can yield a torn path for that one event.
+ *
+ * The base is written as a forward absolute path ("/", "/usr/share/nginx")
+ * into event.interp (always empty for openat/stat otherwise). Userspace joins
+ * it with the user-supplied relative string. The relative part stays as the
+ * caller named it (symlinks in it unresolved); the base is the directory's
+ * canonical path, as /proc/<pid>/cwd would show it. */
+#define AT_FDCWD          (-100)
+#define RESOLVE_IN_ROOT   0x10   /* openat2: absolute paths are dirfd-relative */
+#define BASE_MAX_DEPTH    32     /* path components in a base directory */
+#define BASE_MAX_STEPS    64     /* components + mount crossings */
+#define BASE_BUF          256    /* == sizeof(event.interp) */
+
+#define BASE_OK            0
+#define BASE_FAILED        1     /* unresolvable: count + drop */
+#define BASE_OUTSIDE_ROOT  2     /* not under the task's root: drop */
+#define BASE_NO_FD         3     /* dirfd not open: the syscall fails EBADF */
+
+struct base_scratch {
+	__u64 names[BASE_MAX_DEPTH]; /* const unsigned char * (bpf2go cannot emit pointer types) */
+	char buf[BASE_BUF * 2]; /* slack so a NAME_MAX read at any offset < BASE_BUF stays in bounds */
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__type(key, __u32);
+	__type(value, struct base_scratch);
+	__uint(max_entries, 1);
+} base_scratch SEC(".maps");
+
+static __always_inline struct vfsmount *mount_to_vfsmount(struct mount *m)
+{
+	return (struct vfsmount *)((void *)m + bpf_core_field_offset(struct mount, mnt));
+}
+
+static __always_inline struct mount *vfsmount_to_mount(struct vfsmount *v)
+{
+	return (struct mount *)((void *)v - bpf_core_field_offset(struct mount, mnt));
+}
+
+/* The two walks below run under bpf_loop() (kernel >= 5.17; every kernel the
+ * sensor is tested on is 6.1 or newer) rather than as plain bounded loops: the verifier checks a
+ * bpf_loop callback once instead of once per iteration and per branch, and the
+ * plain-loop version exceeded the 1M processed-instruction limit. */
+#define BASE_RUNNING (-1)
+
+struct walk_ctx {
+	struct dentry   *dentry;
+	struct vfsmount *vfsmnt;
+	struct mount    *mnt;
+	struct dentry   *root_dentry;
+	struct vfsmount *root_mnt;
+	__u32 n;      /* components collected into base_scratch.names */
+	int   status; /* BASE_RUNNING until the walk ends */
+};
+
+/* walk_step: one step of the leaf → root walk (pass 1). */
+static long walk_step(__u32 i, void *data)
+{
+	struct walk_ctx *c = data;
+	/* Copy to locals: a walk_ctx field used inside BPF_CORE_READ() would
+	 * itself be treated as a CO-RE access against the local struct. */
+	struct dentry *dentry = c->dentry;
+	struct vfsmount *vfsmnt = c->vfsmnt;
+	struct mount *mnt = c->mnt;
+	__u32 zero = 0;
+	struct base_scratch *s = bpf_map_lookup_elem(&base_scratch, &zero);
+	if (!s) {
+		c->status = BASE_FAILED;
+		return 1;
+	}
+	if (dentry == c->root_dentry && vfsmnt == c->root_mnt) {
+		c->status = BASE_OK;
+		return 1;
+	}
+	struct dentry *mnt_root = BPF_CORE_READ(vfsmnt, mnt_root);
+	if (dentry == mnt_root) {
+		/* Top of this mount: continue from its mountpoint in the parent. */
+		struct mount *parent = BPF_CORE_READ(mnt, mnt_parent);
+		if (!parent || parent == mnt) {
+			/* Namespace top without passing the task's root. */
+			c->status = BASE_OUTSIDE_ROOT;
+			return 1;
+		}
+		c->dentry = BPF_CORE_READ(mnt, mnt_mountpoint);
+		c->mnt = parent;
+		c->vfsmnt = mount_to_vfsmount(parent);
+		return 0;
+	}
+	struct dentry *up = BPF_CORE_READ(dentry, d_parent);
+	if (!up || up == dentry) {
+		/* A filesystem root that is not a mount root: disconnected. */
+		c->status = BASE_OUTSIDE_ROOT;
+		return 1;
+	}
+	if (c->n >= BASE_MAX_DEPTH) {
+		c->status = BASE_FAILED; /* too deep */
+		return 1;
+	}
+	s->names[c->n & (BASE_MAX_DEPTH - 1)] = (__u64)BPF_CORE_READ(dentry, d_name.name);
+	c->n++;
+	c->dentry = up;
+	return 0;
+}
+
+struct emit_ctx {
+	__u32 n;
+	__u32 off;    /* index of the terminating NUL written so far */
+	int   status;
+};
+
+/* emit_step: append component (n - 1 - j) as "/name" (pass 2, root → leaf). */
+static long emit_step(__u32 j, void *data)
+{
+	struct emit_ctx *c = data;
+	if (j >= c->n) {
+		c->status = BASE_OK;
+		return 1;
+	}
+	__u32 zero = 0;
+	struct base_scratch *s = bpf_map_lookup_elem(&base_scratch, &zero);
+	if (!s) {
+		c->status = BASE_FAILED;
+		return 1;
+	}
+	__u32 off = c->off;
+	if (off >= BASE_BUF - 1) {
+		c->status = BASE_FAILED; /* base path longer than BASE_BUF - 1 */
+		return 1;
+	}
+	/* The masks keep every write provably inside buf (BASE_BUF * 2 bytes,
+	 * so a NAME_MAX + 1 read at any masked offset fits). The empty asm stops
+	 * clang from dropping a mask it can prove redundant: the verifier cannot. */
+	__u32 slash = off, pos = off + 1, idx = c->n - 1 - j;
+	asm volatile("" : "+r"(slash), "+r"(pos), "+r"(idx));
+	s->buf[slash & (BASE_BUF - 1)] = '/';
+	const unsigned char *name = (const unsigned char *)s->names[idx & (BASE_MAX_DEPTH - 1)];
+	long r = bpf_probe_read_kernel_str(&s->buf[pos & (BASE_BUF - 1)], NAME_MAX + 1, name);
+	if (r <= 1) {
+		c->status = BASE_FAILED; /* fault, or an empty component */
+		return 1;
+	}
+	off += r; /* now indexes the NUL just written */
+	if (off > BASE_BUF - 1) {
+		c->status = BASE_FAILED;
+		return 1;
+	}
+	c->off = off;
+	return 0;
+}
+
+/* resolve_base writes the absolute, task-root-relative path of dfd's
+ * directory (or the cwd for AT_FDCWD) into out[BASE_BUF]. Returns BASE_*. */
+static __always_inline int resolve_base(int dfd, char *out)
+{
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	struct fs_struct *fs = BPF_CORE_READ(task, fs);
+	if (!fs)
+		return BASE_FAILED;
+
+	struct walk_ctx w = {};
+	w.root_dentry = BPF_CORE_READ(fs, root.dentry);
+	w.root_mnt = BPF_CORE_READ(fs, root.mnt);
+	if (dfd == AT_FDCWD) {
+		w.dentry = BPF_CORE_READ(fs, pwd.dentry);
+		w.vfsmnt = BPF_CORE_READ(fs, pwd.mnt);
+	} else {
+		if (dfd < 0)
+			return BASE_NO_FD;
+		struct fdtable *fdt = BPF_CORE_READ(task, files, fdt);
+		if (!fdt)
+			return BASE_FAILED;
+		unsigned int max_fds = BPF_CORE_READ(fdt, max_fds);
+		if ((unsigned int)dfd >= max_fds)
+			return BASE_NO_FD;
+		struct file **fds = BPF_CORE_READ(fdt, fd);
+		struct file *f = NULL;
+		if (bpf_probe_read_kernel(&f, sizeof(f), &fds[dfd]) != 0)
+			return BASE_FAILED;
+		if (!f)
+			return BASE_NO_FD;
+		w.dentry = BPF_CORE_READ(f, f_path.dentry);
+		w.vfsmnt = BPF_CORE_READ(f, f_path.mnt);
+	}
+	if (!w.dentry || !w.vfsmnt)
+		return BASE_FAILED;
+	w.mnt = vfsmount_to_mount(w.vfsmnt);
+	w.status = BASE_RUNNING;
+
+	/* Pass 1: walk leaf → root, remembering each component's name. */
+	bpf_loop(BASE_MAX_STEPS, walk_step, &w, 0);
+	if (w.status != BASE_OK)
+		return w.status == BASE_RUNNING ? BASE_FAILED : w.status;
+
+	if (w.n == 0) {
+		out[0] = '/';
+		out[1] = 0;
+		return BASE_OK;
+	}
+
+	/* Pass 2: write the components root → leaf as "/a/b/c". */
+	struct emit_ctx em = { .n = w.n, .off = 0, .status = BASE_RUNNING };
+	bpf_loop(BASE_MAX_DEPTH + 1, emit_step, &em, 0);
+	if (em.status != BASE_OK)
+		return BASE_FAILED;
+
+	__u32 zero = 0;
+	struct base_scratch *s = bpf_map_lookup_elem(&base_scratch, &zero);
+	if (!s)
+		return BASE_FAILED;
+	if (bpf_probe_read_kernel(out, BASE_BUF, s->buf) != 0)
+		return BASE_FAILED;
+	out[BASE_BUF - 1] = 0;
+	return BASE_OK;
+}
+
+/* attach_base fills e->interp with the base directory when e->filename is
+ * relative (or always, for openat2 RESOLVE_IN_ROOT). Returns 0 to submit the
+ * event, -1 if it must be discarded (already counted where it is a loss). */
+static __always_inline int attach_base(struct event *e, int dfd, int in_root)
+{
+	e->interp[0] = 0;
+	if (e->filename[0] == 0)
+		return 0; /* AT_EMPTY_PATH: no path to record; userspace skips it */
+	if (e->filename[0] == '/' && !in_root)
+		return 0;
+	switch (resolve_base(dfd, e->interp)) {
+	case BASE_OK:
+		return 0;
+	case BASE_OUTSIDE_ROOT:
+		stat_inc(STAT_BASE_OUTSIDE_ROOT);
+		return -1;
+	case BASE_NO_FD:
+		return -1; /* the syscall itself fails with EBADF: nothing was opened */
+	default:
+		stat_inc(STAT_BASE_RESOLVE_FAILED);
+		return -1;
+	}
+}
+
 /* Userspace populates this map with the cgroup IDs of containers being
  * profiled. The kprobe discards events for any cgroup not in this map.
  * Key: cgroup ID (u64). Value: u8 sentinel (always 1). */
@@ -88,18 +359,15 @@ struct {
 /* kprobe/do_sys_openat2 fires at the kernel's unified open handler, called
  * for both openat(2) and openat2(2). The raw user-space filename string is
  * captured as provided by the caller — absolute paths ("/usr/lib/libc.so")
- * are emitted directly; relative paths ("app.rb", "config.yml") are emitted
- * as-is and resolved in the userspace router via /proc/<pid>/cwd.
+ * are emitted directly. For relative paths ("app.rb", "self/setgroups") the
+ * directory they are relative to — the dirfd's directory, or the cwd for
+ * AT_FDCWD — is resolved in-kernel at this point (resolve_base) and carried
+ * in event.interp; userspace joins the two. An open whose base cannot be
+ * resolved is discarded and counted, never recorded under a guessed path.
  *
- * We do not use bpf_d_path here because it cannot resolve paths for files in
- * overlayfs containers: file->f_path.dentry points to the underlying layer
- * dentry which is not visible in the calling process's mount namespace, so
- * d_path() consistently returns errors in containerised overlay2 environments.
- *
- * The userspace resolver reads /proc/<pid>/cwd to obtain the container
- * process's CWD and reconstructs the absolute path there.  Because the sensor
- * processes ring-buffer events while the emitting process is still in the
- * syscall, the /proc entry is guaranteed to be valid at resolution time. */
+ * We do not use bpf_d_path here: it is not allowed in kprobe programs. An
+ * absolute path is recorded as the caller named it (symlinks unresolved),
+ * which is what the manifest records. */
 SEC("kprobe/do_sys_openat2")
 int BPF_KPROBE(kprobe_openat, int dfd, const char *filename,
                struct open_how *how)
@@ -139,7 +407,15 @@ int BPF_KPROBE(kprobe_openat, int dfd, const char *filename,
 		bpf_ringbuf_discard(e, 0);
 		return 0;
 	}
-	e->interp[0] = 0;
+
+	/* Relative path (or openat2 RESOLVE_IN_ROOT): resolve the directory it
+	 * is relative to now, while the dirfd and cwd are still the ones the
+	 * kernel uses for this open. See resolve_base. */
+	__u64 resolve = BPF_CORE_READ(how, resolve);
+	if (attach_base(e, dfd, (resolve & RESOLVE_IN_ROOT) != 0) != 0) {
+		bpf_ringbuf_discard(e, 0);
+		return 0;
+	}
 
 	bpf_ringbuf_submit(e, 0);
 	return 0;
@@ -187,7 +463,10 @@ int BPF_KPROBE(kprobe_stat, int dfd, const char *filename)
 		bpf_ringbuf_discard(e, 0);
 		return 0;
 	}
-	e->interp[0] = 0;
+	if (attach_base(e, dfd, 0) != 0) {
+		bpf_ringbuf_discard(e, 0);
+		return 0;
+	}
 
 	bpf_ringbuf_submit(e, 0);
 	return 0;

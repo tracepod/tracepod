@@ -350,7 +350,7 @@ event can be dropped, and how each is counted:
 | `bpf_reserve_failed` | hard (`total`) | BPF programs (all 3 kprobes) | in-kernel per-CPU map | `bpf_ringbuf_reserve()` returned `NULL` — the ring was full because userspace was not draining fast enough. **The primary buffer-pressure loss point.** |
 | `decode_failed` | hard (`total`) | userspace ring-buffer consumer | userspace atomic | a committed record was too short/malformed to decode into an event and was skipped. |
 | `untracked_cgroup` | hard (`total`) | userspace router | userspace atomic | the kernel emitted an event for an allowed cgroup that arrived with no live aggregator — the brief race between the BPF allowlist and the userspace aggregator map at container start/stop. |
-| `path_read_failed` | **tolerated** | openat BPF kprobe | in-kernel per-CPU map | `bpf_probe_read_user_str()` faulted on the userspace filename pointer (e.g. the page is not yet present): the reservation succeeded but the path was unreadable, so the open went **unidentified**. See below. |
+| `path_read_failed` | **tolerated** | openat/stat BPF kprobes | in-kernel per-CPU map | `bpf_probe_read_user_str()` faulted on the userspace filename pointer (e.g. the page is not yet present), or the directory a relative path is relative to (dirfd or cwd) could not be resolved in-kernel (base longer than 255 bytes, deeper than 32 components, or a read fault): the reservation succeeded but the path could not be identified, so the open went **unidentified**. See below. |
 
 The BPF-side stages **must** be counted in the kernel (a per-CPU array, read at
 profile finalisation): userspace never sees a reservation that never happened, nor
