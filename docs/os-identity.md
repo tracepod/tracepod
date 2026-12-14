@@ -32,13 +32,69 @@ its content differs from the source file. `harden build` reports what it kept:
 OS identity: /etc/debian_version, /etc/os-release, /usr/lib/os-release; dpkg database: 16 of 87 packages
 ```
 
-If the database file is already part of the image, because the workload opened
-it or it was force-included (`--include /var/lib/dpkg`), it is kept unchanged and
-the summary says `kept whole`.
+The database is trimmed even when the workload opened it. Entrypoint scripts
+often run the package manager (the official nginx images run `apk` or
+`dpkg-query` to look up a config file), and keeping a database whole just
+because it was read reported every vulnerability of every removed package. The
+trimmed file is still a valid database: `apk info` or `dpkg-query -W` in the
+hardened image lists the retained packages. The same applies to a
+distroless-style `status.d`: files of removed packages are left out even if the
+workload opened them.
+
+Only an explicit include keeps the database unchanged: an `--include` path that
+covers the file (`--include /var/lib/dpkg`, `--include /lib/apk`,
+`--include /var/lib/dpkg/status.d`), or an entry the operator added to the
+manifest by hand. The summary then says `kept whole`.
+
+Measured on images profiled with the sensor while serving requests (grype
+0.121.2, same database for every scan, linux/arm64). The reference is the source
+image's scan restricted to the packages the hardened image's own package
+manager lists:
+
+| Image | Source | Before (DB kept whole because observed) | After (trimmed) | Reference |
+|-------|-------:|----------------------------------------:|----------------:|----------:|
+| nginx:1.27-alpine (apk opened by the entrypoint) | 286 | 286 | **106** (13 of 68 packages) | 106 |
+| nginx:1.27 (Debian 12; `dpkg-query` opened the status file) | 805 | 831 | **161** (19 of 149 packages) | 161 |
+
+The trimmed results have no false and no missed findings against the
+reference. (The "before" Debian image reported more than its source because it
+listed all 149 packages and scanners also matched the remaining binaries by
+their ELF notes.)
 
 These entries are recorded in the manifest as `source: "manual"` with
 `included_because: "os-identity"` or `"package-db"`, and do not lower the
 [confidence score](CONFIDENCE.md).
+
+## Runtime directories
+
+Programs create files at start in directories they do not open beforehand: pid
+files, sockets, lock files, temporary files, cache files and logs. A profile
+then lists nothing beneath those directories, and without the directories the
+program fails at start (`open() "/run/nginx.pid" failed`,
+`mkdir() "/var/cache/nginx/client_temp" failed`). `harden build` therefore
+always keeps these directories when the source image has them:
+
+| Kept as an empty directory | Examples |
+|----------------------------|----------|
+| `/run`, `/var/run`, `/tmp`, `/var/tmp`, `/var/log` | |
+| every direct subdirectory of `/run`, `/var/cache`, `/var/lib` and `/var/log` | `/run/lock`, `/var/run/postgresql`, `/var/cache/nginx`, `/var/lib/nginx`, `/var/log/nginx` |
+| a symlink directly inside one of the kept directories whose target is under `/dev` | `/var/log/nginx/access.log -> /dev/stdout` |
+
+Only the directory entry is kept, with the source's type, mode, owner and
+modification time: `/tmp` stays `1777`, `/var/cache/nginx` keeps its owner, and
+a symlink such as `/var/run -> ../run` stays a symlink (its target is kept too).
+Files beneath these directories are kept only when the profile lists them. The
+`/dev` symlinks carry no content; keeping them means the program still logs to
+the container's output instead of to a file in the image. Subdirectories are
+kept whether or not anything else under `/var/cache` or `/var/lib` is kept:
+nginx needs `/var/cache/nginx` even when the profile lists nothing else under
+`/var/cache`.
+
+`harden build` prints the list (`Runtime dirs: ...`), and
+`BuildResult.RuntimeDirs` returns it. These entries are recorded as
+`source: "manual"` with `included_because: "runtime-dir"` and do not lower the
+[confidence score](CONFIDENCE.md). They are not affected by
+`--no-os-identity`.
 
 ## Opting out
 

@@ -6,6 +6,34 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A hardened image could fail to start because a runtime directory was
+  removed: nothing beneath `/run` or `/var/cache/nginx` is opened before
+  nginx creates its pid file and temp directories, so the profile listed
+  neither and nginx exited with `mkdir() "/var/cache/nginx/client_temp"
+  failed` / `open() "/run/nginx.pid" failed`. `harden build` now always keeps
+  `/run`, `/var/run`, `/tmp`, `/var/tmp`, `/var/log` and the direct
+  subdirectories of `/run`, `/var/cache`, `/var/lib` and `/var/log` when the
+  source has them, as empty directories with the source's type, mode and
+  owner (`/var/run -> ../run` stays a symlink), plus symlinks inside them that
+  point into `/dev` (`/var/log/nginx/access.log -> /dev/stdout`). Contents are
+  kept only when profiled. They are listed as `Runtime dirs:` and in
+  `BuildResult.RuntimeDirs`, recorded with `included_because: "runtime-dir"`,
+  and do not lower the confidence score. Tested on `nginx:1.27-alpine` and
+  `nginx:1.27`: both now serve requests from the hardened image.
+- A package database the workload opened was kept whole, so vulnerability
+  scans of the hardened image reported every removed package. The official
+  nginx images run `apk` / `dpkg-query` from their entrypoint, so grype found
+  the same 286 vulnerabilities in a hardened `nginx:1.27-alpine` as in the
+  source image (831 vs 805 for `nginx:1.27`). The apk `installed` file, the
+  dpkg `status` file and distroless `status.d` files are now trimmed to the
+  retained packages even when opened; only an `--include` covering them (or a
+  hand-added manifest entry) keeps them unchanged. The trimmed databases stay
+  readable by `apk info` and `dpkg-query`. Measured: 106 vulnerabilities for
+  `nginx:1.27-alpine` and 161 for `nginx:1.27`, matching the source scans
+  restricted to the retained packages. See docs/os-identity.md.
+
 ## [0.2.20] - 2026-12-12
 
 ### Added

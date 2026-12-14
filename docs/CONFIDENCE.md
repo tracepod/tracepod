@@ -80,7 +80,7 @@ The score starts at 100 and penalties are subtracted for each signal detected.
 
 ### Manual entries (−5 per entry, capped at −25)
 
-**Trigger:** The manifest contains `source: "manual"` entries that were not added by the hardener itself (i.e. `included_because` is not `"scratch-compat"`, `"os-identity"` or `"package-db"`).
+**Trigger:** The manifest contains `source: "manual"` entries that were not added by the hardener itself (i.e. `included_because` is not `"scratch-compat"`, `"os-identity"`, `"package-db"` or `"runtime-dir"`).
 
 **What this means:** Each manual entry represents a path that the eBPF sensor did not observe during profiling. You added it because you knew it was needed — but the sensor didn't see it. This is a coverage gap.
 

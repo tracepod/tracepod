@@ -167,6 +167,9 @@ func runBuild(args []string) int {
 		fmt.Printf("Skipped:     %d observed %s beneath a non-directory (for example \"file.php/.htaccess\"); they cannot exist in the image\n",
 			result.SkippedProbePaths, pluralStr(result.SkippedProbePaths, "path", "paths"))
 	}
+	if len(result.RuntimeDirs) > 0 {
+		fmt.Printf("Runtime dirs: %s (kept empty)\n", strings.Join(result.RuntimeDirs, ", "))
+	}
 	if line := osIdentityLine(result); line != "" {
 		fmt.Printf("OS identity: %s\n", line)
 	}
@@ -380,7 +383,7 @@ func osIdentityLine(r hardener.BuildResult) string {
 	}
 	if r.PackageDB.Format != "" {
 		if r.PackageDB.Whole {
-			parts = append(parts, fmt.Sprintf("%s database: kept whole (%d packages, included or observed)", r.PackageDB.Format, r.PackageDB.Total))
+			parts = append(parts, fmt.Sprintf("%s database: kept whole (%d packages, --include)", r.PackageDB.Format, r.PackageDB.Total))
 		} else {
 			parts = append(parts, fmt.Sprintf("%s database: %d of %d packages", r.PackageDB.Format, r.PackageDB.Kept, r.PackageDB.Total))
 		}

@@ -73,6 +73,11 @@ type BuildOptions struct {
 	// non-directory symlink in the source image.
 	EnsurePaths []EnsureEntry
 
+	// Runtime and scratch directories (/run, /var/run, /tmp, /var/tmp,
+	// /var/log and the direct subdirectories of /run, /var/cache, /var/lib
+	// and /var/log) are always kept as empty directories when the source
+	// image has them. See BuildResult.RuntimeDirs.
+
 	// SkipOSIdentity, when true, leaves out the source image's OS identity:
 	// the os-release files and the trimmed package database (dpkg status and
 	// the kept packages' md5sums/conffiles, or apk installed) that list the
@@ -123,6 +128,11 @@ type BuildResult struct {
 
 	// EnsuredCount is the number of ensure-dir + ensure-file entries added to the layer.
 	EnsuredCount int
+
+	// RuntimeDirs are the runtime and scratch directories (/run, /tmp,
+	// /var/cache/<x>, ...) kept as empty directories, sorted. See
+	// keepRuntimeDirs.
+	RuntimeDirs []string
 
 	// OSIdentityPaths are the os-release (and similar) files kept so scanners
 	// can identify the distribution release. Empty with SkipOSIdentity.
@@ -310,6 +320,11 @@ func BuildImage(
 		ensuredCount = len(m.Files) - before
 	}
 
+	// Keep the runtime and scratch directories (/run, /tmp, ...) as empty
+	// directories: programs create files there at start without opening
+	// anything beforehand, so profiles rarely list them.
+	runtimeDirs := keepRuntimeDirs(m, stagingDir)
+
 	// Fail fast if any manifest path leaked a host staging path.
 	expandSymlinkTargets(m, stagingDir)
 	if err := checkNoStagingPaths(m, rawStagingDir, stagingDir); err != nil {
@@ -320,7 +335,7 @@ func BuildImage(
 	// the final file set: the database lists the packages that set retains.
 	var osID osIdentityResult
 	if !opts.SkipOSIdentity {
-		osID = keepOSIdentity(m, stagingDir)
+		osID = keepOSIdentity(m, stagingDir, opts.IncludePaths)
 	}
 
 	// Build a deterministic, gzip-compressed tar layer from the final file set.
@@ -397,6 +412,7 @@ func BuildImage(
 		MissingIncludes:       missingIncludes,
 		MissingIncludeReasons: missingIncludeReasons,
 		EnsuredCount:          ensuredCount,
+		RuntimeDirs:           runtimeDirs,
 		OSIdentityPaths:       osID.Paths,
 		PackageDB:             osID.PackageDB,
 		SkippedProbePaths:     int(skippedProbes.Load()),
