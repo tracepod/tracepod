@@ -62,9 +62,11 @@ type PackageDBSummary struct {
 	Total int
 	// Kept is the number of those listed in the hardened image's database.
 	Kept int
-	// Whole is true when the database file was already in the image (the
-	// workload opened it, or it was force-included): it is then kept
-	// unchanged, not trimmed.
+	// Whole is true when the operator explicitly included the database
+	// (--include covering it, or a user-added manifest entry): it is then
+	// kept unchanged, not trimmed. A database the workload merely opened
+	// (a package manager run by an entrypoint script) is trimmed like any
+	// other, so scanners do not report packages the build removed.
 	Whole bool
 }
 
@@ -165,10 +167,12 @@ func packageRetained(root string, owned []string, rs *retainedSet) bool {
 // keepOSIdentity adds the source image's os-release files and trimmed package
 // database to m. It must run on the final file set (after directory
 // inclusion, ensure entries and symlink expansion) because the package
-// database lists the packages that set retains.
-func keepOSIdentity(m *manifest.Manifest, root string) osIdentityResult {
+// database lists the packages that set retains. includePaths are the
+// operator's --include paths: a database file they cover is kept unchanged.
+func keepOSIdentity(m *manifest.Manifest, root string, includePaths []string) osIdentityResult {
 	now := time.Now().UTC()
 	res := osIdentityResult{Overrides: map[string][]byte{}}
+	explicit := explicitlyIncluded(m, includePaths)
 
 	for _, p := range osIdentityFiles {
 		if _, err := os.Lstat(inRootHostPath(root, p)); err != nil {
@@ -194,13 +198,46 @@ func keepOSIdentity(m *manifest.Manifest, root string) osIdentityResult {
 
 	switch {
 	case isRegular(root, dpkgStatusPath):
-		res.PackageDB = trimDpkg(m, root, rs, res.Overrides, now)
+		res.PackageDB = trimDpkg(m, root, rs, res.Overrides, explicit, now)
 	case isDir(root, dpkgStatusDDir):
-		res.PackageDB = trimDpkgDistroless(m, root, rs, now)
+		res.PackageDB = trimDpkgDistroless(m, root, rs, explicit, now)
 	case isRegular(root, apkInstalledDB):
-		res.PackageDB = trimApk(m, root, rs, res.Overrides, now)
+		res.PackageDB = trimApk(m, root, rs, res.Overrides, explicit, now)
 	}
 	return res
+}
+
+// explicitlyIncluded returns the "did the operator ask for this exact file"
+// test used for package database files: true when an --include path is the
+// file or one of its parent directories, or when the manifest entry was added
+// by the operator (directory inclusion, or a user-added manual entry). An
+// entry the workload was merely observed opening is not explicit.
+func explicitlyIncluded(m *manifest.Manifest, includePaths []string) func(string) bool {
+	var incs []string
+	for _, p := range includePaths {
+		if p = normalizeImagePath(p); p != "" {
+			incs = append(incs, p)
+		}
+	}
+	return func(p string) bool {
+		p = normalizeImagePath(p)
+		for _, inc := range incs {
+			if inc == "/" || p == inc || strings.HasPrefix(p, inc+"/") {
+				return true
+			}
+		}
+		e, ok := m.Files[p]
+		if !ok {
+			return false
+		}
+		switch e.Source {
+		case manifest.SourceDirectoryInclusion:
+			return true
+		case manifest.SourceManual:
+			return !manifest.IsHardenerAdded(e.IncludedBecause) && e.IncludedBecause != "symlink-target"
+		}
+		return false
+	}
 }
 
 // addHardenerEntry adds path to m with source manual and the given reason,
@@ -308,16 +345,19 @@ func dpkgInfoBase(root, pkg, arch string) string {
 // trimDpkg writes a dpkg status listing only the retained packages, and keeps
 // their md5sums/conffiles info files (scanners read them for file ownership,
 // which is how they tell a dpkg-owned library from one found by its ELF note).
-func trimDpkg(m *manifest.Manifest, root string, rs *retainedSet, overrides map[string][]byte, now time.Time) PackageDBSummary {
+func trimDpkg(m *manifest.Manifest, root string, rs *retainedSet, overrides map[string][]byte, explicit func(string) bool, now time.Time) PackageDBSummary {
 	data, err := os.ReadFile(inRootHostPath(root, dpkgStatusPath))
 	if err != nil {
 		return PackageDBSummary{}
 	}
 	stanzas := splitStanzas(data)
 	sum := PackageDBSummary{Format: "dpkg", Total: len(stanzas)}
-	if _, ok := m.Files[dpkgStatusPath]; ok {
-		// Already in the image (observed, or --include /var/lib/dpkg): the
-		// operator asked for the source file, keep it unchanged.
+	if explicit(dpkgStatusPath) {
+		// --include /var/lib/dpkg (or a user-added entry): the operator
+		// asked for the source file, keep it unchanged. A status file the
+		// workload only opened is trimmed below; the entry stays as
+		// observed and carries the trimmed content.
+		addHardenerEntry(m, dpkgStatusPath, manifest.IncludedBecausePackageDB, now)
 		sum.Kept, sum.Whole = sum.Total, true
 		return sum
 	}
@@ -345,7 +385,7 @@ func trimDpkg(m *manifest.Manifest, root string, rs *retainedSet, overrides map[
 // trimDpkgDistroless keeps the per-package files of a distroless-style
 // /var/lib/dpkg/status.d (one status stanza per file, optional <name>.md5sums)
 // for the retained packages. Kept files are unchanged copies.
-func trimDpkgDistroless(m *manifest.Manifest, root string, rs *retainedSet, now time.Time) PackageDBSummary {
+func trimDpkgDistroless(m *manifest.Manifest, root string, rs *retainedSet, explicit func(string) bool, now time.Time) PackageDBSummary {
 	entries, err := os.ReadDir(inRootHostPath(root, dpkgStatusDDir))
 	if err != nil {
 		return PackageDBSummary{}
@@ -367,6 +407,18 @@ func trimDpkgDistroless(m *manifest.Manifest, root string, rs *retainedSet, now 
 		sum.Total++
 		owned, infoFiles := dpkgOwnedFiles(root, dpkgStatusDDir, n)
 		if !packageRetained(root, owned, rs) {
+			// Drop the package's files even when the workload opened them
+			// (a package manager reading the database): only an explicit
+			// include keeps a removed package listed.
+			for _, f := range append([]string{n}, infoFiles...) {
+				p := dpkgStatusDDir + "/" + f
+				if _, ok := m.Files[p]; ok && !explicit(p) {
+					delete(m.Files, p)
+				}
+			}
+			if explicit(dpkgStatusDDir + "/" + n) {
+				sum.Kept++
+			}
 			continue
 		}
 		sum.Kept++
@@ -380,15 +432,18 @@ func trimDpkgDistroless(m *manifest.Manifest, root string, rs *retainedSet, now 
 
 // trimApk writes an apk installed database listing only the retained
 // packages. Owned paths are the "F:" directory plus "R:" file lines.
-func trimApk(m *manifest.Manifest, root string, rs *retainedSet, overrides map[string][]byte, now time.Time) PackageDBSummary {
+func trimApk(m *manifest.Manifest, root string, rs *retainedSet, overrides map[string][]byte, explicit func(string) bool, now time.Time) PackageDBSummary {
 	data, err := os.ReadFile(inRootHostPath(root, apkInstalledDB))
 	if err != nil {
 		return PackageDBSummary{}
 	}
 	stanzas := splitStanzas(data)
 	sum := PackageDBSummary{Format: "apk", Total: len(stanzas)}
-	if _, ok := m.Files[apkInstalledDB]; ok {
-		sum.Kept, sum.Whole = sum.Total, true // already in the image: unchanged
+	if explicit(apkInstalledDB) {
+		// --include /lib/apk (or a user-added entry): unchanged. A database
+		// the workload only opened (apk run by an entrypoint) is trimmed.
+		addHardenerEntry(m, apkInstalledDB, manifest.IncludedBecausePackageDB, now)
+		sum.Kept, sum.Whole = sum.Total, true
 		return sum
 	}
 	var kept []string

@@ -148,13 +148,17 @@ const (
 	// IncludedBecausePackageDB marks the trimmed package database (and the
 	// package info files scanners read with it).
 	IncludedBecausePackageDB = "package-db"
+	// IncludedBecauseRuntimeDir marks the runtime and scratch directories
+	// (/run, /tmp, /var/cache/<x>, ...) kept as empty directories so a
+	// program can create its pid, socket, temporary and log files there.
+	IncludedBecauseRuntimeDir = "runtime-dir"
 )
 
 // IsHardenerAdded reports whether a manual entry with this IncludedBecause
 // was added by the hardener itself rather than by the operator.
 func IsHardenerAdded(includedBecause string) bool {
 	switch includedBecause {
-	case IncludedBecauseScratchCompat, IncludedBecauseOSIdentity, IncludedBecausePackageDB:
+	case IncludedBecauseScratchCompat, IncludedBecauseOSIdentity, IncludedBecausePackageDB, IncludedBecauseRuntimeDir:
 		return true
 	}
 	return false

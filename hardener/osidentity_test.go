@@ -84,7 +84,7 @@ func TestKeepOSIdentity_Dpkg(t *testing.T) {
 	// soname symlink; tar and libc are gone.
 	m := manifestWith("/usr/bin/bash", "/usr/lib/aarch64-linux-gnu/libz.so.1.2.13")
 
-	res := keepOSIdentity(m, root)
+	res := keepOSIdentity(m, root, nil)
 
 	wantPaths := []string{"/etc/debian_version", "/etc/os-release", "/usr/lib/os-release"}
 	if !reflect.DeepEqual(res.Paths, wantPaths) {
@@ -129,7 +129,7 @@ func TestKeepOSIdentity_Dpkg(t *testing.T) {
 func TestKeepOSIdentity_RemovalConsistent(t *testing.T) {
 	root := dpkgFixture(t)
 	m := manifestWith("/usr/bin/bash", "/usr/lib/aarch64-linux-gnu/libz.so.1.2.13")
-	res := keepOSIdentity(m, root)
+	res := keepOSIdentity(m, root, nil)
 
 	keys := make([]string, 0, len(m.Files))
 	for k := range m.Files {
@@ -160,7 +160,7 @@ func TestKeepOSIdentity_NoSourceFiles(t *testing.T) {
 	root := t.TempDir()
 	writeFixture(t, root, "/app/server", "static")
 	m := manifestWith("/app/server")
-	res := keepOSIdentity(m, root)
+	res := keepOSIdentity(m, root, nil)
 	if len(res.Paths) != 0 || res.PackageDB.Format != "" || len(res.Overrides) != 0 {
 		t.Errorf("scratch-like source: got %+v", res)
 	}
@@ -172,7 +172,7 @@ func TestKeepOSIdentity_NoSourceFiles(t *testing.T) {
 func TestKeepOSIdentity_ObservedEntryKeepsSource(t *testing.T) {
 	root := dpkgFixture(t)
 	m := manifestWith("/usr/lib/os-release")
-	keepOSIdentity(m, root)
+	keepOSIdentity(m, root, nil)
 	if e := m.Files["/usr/lib/os-release"]; e.Source != manifest.SourceDirect {
 		t.Errorf("observed os-release overwritten: %+v", e)
 	}
@@ -189,7 +189,7 @@ func TestKeepOSIdentity_Apk(t *testing.T) {
 	writeFixture(t, root, apkInstalledDB, musl+"\n\n"+busybox+"\n\n")
 	m := manifestWith("/lib/ld-musl-aarch64.so.1")
 
-	res := keepOSIdentity(m, root)
+	res := keepOSIdentity(m, root, nil)
 	if res.PackageDB != (PackageDBSummary{Format: "apk", Total: 2, Kept: 1}) {
 		t.Errorf("PackageDB = %+v", res.PackageDB)
 	}
@@ -214,7 +214,7 @@ func TestKeepOSIdentity_DpkgDistroless(t *testing.T) {
 	writeFixture(t, root, d+"tzdata", "Package: tzdata\nVersion: 2024a\n") // no ownership data: kept
 	m := manifestWith("/usr/lib/aarch64-linux-gnu/libc.so.6")
 
-	res := keepOSIdentity(m, root)
+	res := keepOSIdentity(m, root, nil)
 	if res.PackageDB != (PackageDBSummary{Format: "dpkg-distroless", Total: 3, Kept: 2}) {
 		t.Errorf("PackageDB = %+v", res.PackageDB)
 	}
@@ -369,23 +369,134 @@ func TestBuildImage_SkipOSIdentity(t *testing.T) {
 	}
 }
 
-// TestKeepOSIdentity_IncludedDatabaseKeptWhole: an operator who force-includes
-// /var/lib/dpkg (or a workload that opens the status file) gets the source
-// file unchanged, not a trimmed one.
-func TestKeepOSIdentity_IncludedDatabaseKeptWhole(t *testing.T) {
+// TestKeepOSIdentity_ObservedDatabaseTrimmed: a status file the workload
+// opened (a package manager run by an entrypoint script) is trimmed like any
+// other; the observed entry stays and carries the trimmed content.
+func TestKeepOSIdentity_ObservedDatabaseTrimmed(t *testing.T) {
 	root := dpkgFixture(t)
 	m := manifestWith("/usr/bin/bash", dpkgStatusPath)
-	res := keepOSIdentity(m, root)
-	if res.PackageDB != (PackageDBSummary{Format: "dpkg", Total: 6, Kept: 6, Whole: true}) {
-		t.Errorf("PackageDB = %+v", res.PackageDB)
+	res := keepOSIdentity(m, root, nil)
+	if res.PackageDB.Whole || res.PackageDB.Kept >= res.PackageDB.Total {
+		t.Errorf("observed status not trimmed: %+v", res.PackageDB)
 	}
-	if _, ok := res.Overrides[dpkgStatusPath]; ok {
-		t.Error("included status file must not be overridden")
+	got, ok := res.Overrides[dpkgStatusPath]
+	if !ok {
+		t.Fatal("observed status file must carry the trimmed content")
+	}
+	if strings.Contains(string(got), "Package: tar\n") {
+		t.Errorf("removed package tar still listed: %q", got)
+	}
+	if !strings.Contains(string(got), "Package: bash\n") {
+		t.Errorf("kept package bash missing: %q", got)
 	}
 	if e := m.Files[dpkgStatusPath]; e.Source != manifest.SourceDirect {
 		t.Errorf("status entry changed: %+v", e)
 	}
 	if len(res.Paths) == 0 {
 		t.Error("os-release files must still be kept")
+	}
+}
+
+// TestKeepOSIdentity_IncludedDatabaseKeptWhole: an operator who force-includes
+// /var/lib/dpkg gets the source file unchanged, whether or not the workload
+// also opened it (directory inclusion never replaces an observed entry, so
+// the include list itself decides).
+func TestKeepOSIdentity_IncludedDatabaseKeptWhole(t *testing.T) {
+	for name, tc := range map[string]struct {
+		paths    []string
+		includes []string
+	}{
+		"include covers observed file": {[]string{"/usr/bin/bash", dpkgStatusPath}, []string{"/var/lib/dpkg/"}},
+		"include of the file itself":   {[]string{"/usr/bin/bash"}, []string{dpkgStatusPath}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := dpkgFixture(t)
+			m := manifestWith(tc.paths...)
+			res := keepOSIdentity(m, root, tc.includes)
+			if res.PackageDB != (PackageDBSummary{Format: "dpkg", Total: 6, Kept: 6, Whole: true}) {
+				t.Errorf("PackageDB = %+v", res.PackageDB)
+			}
+			if _, ok := res.Overrides[dpkgStatusPath]; ok {
+				t.Error("included status file must not be overridden")
+			}
+			if _, ok := m.Files[dpkgStatusPath]; !ok {
+				t.Error("included status file missing from the manifest")
+			}
+		})
+	}
+	// A directory-inclusion entry is explicit too.
+	root := dpkgFixture(t)
+	m := manifestWith("/usr/bin/bash")
+	m.Files[dpkgStatusPath] = manifest.FileEntry{Source: manifest.SourceDirectoryInclusion}
+	if res := keepOSIdentity(m, root, nil); !res.PackageDB.Whole {
+		t.Errorf("directory-inclusion entry trimmed: %+v", res.PackageDB)
+	}
+	// An unrelated include does not count.
+	m = manifestWith("/usr/bin/bash", dpkgStatusPath)
+	if res := keepOSIdentity(m, root, []string{"/var/lib/dpkg-other", "/var/lib/dp"}); res.PackageDB.Whole {
+		t.Errorf("unrelated include kept the database whole: %+v", res.PackageDB)
+	}
+}
+
+// TestKeepOSIdentity_ApkObservedTrimmed is the nginx:alpine case: the
+// entrypoint runs apk, which opens /lib/apk/db/installed.
+func TestKeepOSIdentity_ApkObservedTrimmed(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root, "/etc/os-release", "ID=alpine\nVERSION_ID=3.20.3\n")
+	writeFixture(t, root, "/lib/ld-musl-aarch64.so.1", "ELF musl")
+	writeFixture(t, root, "/bin/busybox", "ELF busybox")
+	musl := "C:Q1abc=\nP:musl\nV:1.2.5-r0\nA:aarch64\nF:lib\nR:ld-musl-aarch64.so.1\na:0:0:755"
+	busybox := "C:Q1def=\nP:busybox\nV:1.36.1-r29\nA:aarch64\nF:bin\nR:busybox\na:0:0:755"
+	writeFixture(t, root, apkInstalledDB, musl+"\n\n"+busybox+"\n\n")
+
+	m := manifestWith("/lib/ld-musl-aarch64.so.1", apkInstalledDB)
+	res := keepOSIdentity(m, root, nil)
+	if res.PackageDB != (PackageDBSummary{Format: "apk", Total: 2, Kept: 1}) {
+		t.Errorf("PackageDB = %+v", res.PackageDB)
+	}
+	if got := string(res.Overrides[apkInstalledDB]); got != musl+"\n" {
+		t.Errorf("trimmed installed = %q", got)
+	}
+
+	m = manifestWith("/lib/ld-musl-aarch64.so.1", apkInstalledDB)
+	res = keepOSIdentity(m, root, []string{"/lib/apk"})
+	if res.PackageDB != (PackageDBSummary{Format: "apk", Total: 2, Kept: 2, Whole: true}) || len(res.Overrides) != 0 {
+		t.Errorf("--include /lib/apk: %+v overrides %v", res.PackageDB, res.Overrides)
+	}
+}
+
+// TestKeepOSIdentity_DistrolessObservedTrimmed: status.d files of removed
+// packages are dropped even when the workload opened them, unless included.
+func TestKeepOSIdentity_DistrolessObservedTrimmed(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root, "/etc/os-release", "ID=debian\nVERSION_ID=\"12\"\n")
+	writeFixture(t, root, "/usr/lib/aarch64-linux-gnu/libc.so.6", "ELF libc")
+	writeFixture(t, root, "/usr/bin/openssl", "ELF openssl")
+	d := dpkgStatusDDir + "/"
+	writeFixture(t, root, d+"libc6", stLibc+"\n")
+	writeFixture(t, root, d+"libc6.md5sums", "0123  usr/lib/aarch64-linux-gnu/libc.so.6\n")
+	writeFixture(t, root, d+"openssl", "Package: openssl\nVersion: 3.0\n")
+	writeFixture(t, root, d+"openssl.md5sums", "0123  usr/bin/openssl\n")
+
+	m := manifestWith("/usr/lib/aarch64-linux-gnu/libc.so.6", d+"libc6", d+"openssl", d+"openssl.md5sums")
+	res := keepOSIdentity(m, root, nil)
+	if res.PackageDB != (PackageDBSummary{Format: "dpkg-distroless", Total: 2, Kept: 1}) {
+		t.Errorf("PackageDB = %+v", res.PackageDB)
+	}
+	for p, want := range map[string]bool{d + "libc6": true, d + "libc6.md5sums": true, d + "openssl": false, d + "openssl.md5sums": false} {
+		if _, ok := m.Files[p]; ok != want {
+			t.Errorf("%s in manifest = %v, want %v", p, ok, want)
+		}
+	}
+
+	m = manifestWith("/usr/lib/aarch64-linux-gnu/libc.so.6", d+"openssl", d+"openssl.md5sums")
+	res = keepOSIdentity(m, root, []string{dpkgStatusDDir})
+	if res.PackageDB.Kept != 2 {
+		t.Errorf("--include status.d: %+v", res.PackageDB)
+	}
+	for _, p := range []string{d + "openssl", d + "openssl.md5sums"} {
+		if _, ok := m.Files[p]; !ok {
+			t.Errorf("%s dropped despite --include", p)
+		}
 	}
 }
