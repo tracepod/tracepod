@@ -6,6 +6,8 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+## [0.2.21] - 2026-12-14
+
 ### Fixed
 
 - A hardened image could fail to start because a runtime directory was
@@ -701,7 +703,8 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 - `schema_version` changed type from string (`"1"`) to integer (`2`). Consumers
   must treat a string `schema_version` (or its absence) as a legacy v1 profile.
 
-[Unreleased]: https://github.com/tracepod/tracepod/compare/v0.2.20...HEAD
+[Unreleased]: https://github.com/tracepod/tracepod/compare/v0.2.21...HEAD
+[0.2.21]: https://github.com/tracepod/tracepod/compare/v0.2.20...v0.2.21
 [0.2.20]: https://github.com/tracepod/tracepod/compare/v0.2.19...v0.2.20
 [0.2.19]: https://github.com/tracepod/tracepod/compare/v0.2.18...v0.2.19
 [0.2.18]: https://github.com/tracepod/tracepod/compare/v0.2.17...v0.2.18
