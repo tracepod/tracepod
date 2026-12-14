@@ -56,8 +56,10 @@ manager lists:
 | nginx:1.27-alpine (apk opened by the entrypoint) | 286 | 286 | **106** (13 of 68 packages) | 106 |
 | nginx:1.27 (Debian 12; `dpkg-query` opened the status file) | 805 | 831 | **161** (19 of 149 packages) | 161 |
 
-The trimmed results have no false and no missed findings against the
-reference. (The "before" Debian image reported more than its source because it
+The trimmed results match that reference exactly: scanners report the
+vulnerabilities of the listed packages and nothing else (no removed package,
+no second match through ELF package notes). Which packages are retained follows
+the rule above. (The "before" Debian image reported more than its source because it
 listed all 149 packages and scanners also matched the remaining binaries by
 their ELF notes.)
 
