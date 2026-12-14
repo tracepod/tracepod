@@ -21,6 +21,8 @@ import (
 	"os"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Root is where the targets live once renamed into place.
@@ -72,8 +74,8 @@ func run() error {
 		return fmt.Errorf("openat(dirfd): %w", err)
 	}
 
-	var st syscall.Stat_t
-	if err := syscall.Fstatat(dfd, "sub/target-stat", &st, 0); err != nil {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dfd, "sub/target-stat", &st, 0); err != nil {
 		return fmt.Errorf("fstatat(dirfd): %w", err)
 	}
 
