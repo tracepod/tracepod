@@ -82,6 +82,12 @@ as the caller named it (symlinks in it unresolved); the base is the directory's 
 path, as `/proc/<pid>/cwd` shows it (e.g. `chdir("/bin")` on a merged-/usr image gives
 `/usr/bin`).
 
+The execve probe (`security_bprm_check`) uses the same resolver for `bprm->filename` and
+`bprm->interp`: a relative name (`./run`) is joined with the cwd, and the
+`/dev/fd/<N>/<name>` name the kernel gives `execveat(dirfd, name)` (or `/dev/fd/<N>` with
+`AT_EMPTY_PATH`) is resolved against fd N, which is still open at that point. The joined
+path is written back into the event, so userspace records it like any absolute exec.
+
 Limits: a base directory longer than 255 bytes or deeper than 32 components, or a kernel
 read fault during the walk, drops the event and counts it in the tolerated
 `path_read_failed` stage. A base outside the task's root (a dirfd opened before a

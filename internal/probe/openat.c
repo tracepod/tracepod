@@ -257,10 +257,14 @@ static long emit_step(__u32 j, void *data)
 	return 0;
 }
 
-/* resolve_base writes the absolute, task-root-relative path of dfd's
- * directory (or the cwd for AT_FDCWD) into out[BASE_BUF]. Returns BASE_*. */
-static __always_inline int resolve_base(int dfd, char *out)
+/* resolve_into_scratch writes the absolute, task-root-relative path of the
+ * file dfd refers to (usually a directory; the cwd for AT_FDCWD) into
+ * base_scratch.buf, NUL-terminated, and its length into *len. Returns BASE_*. */
+static __always_inline int resolve_into_scratch(int dfd, __u32 *len)
 {
+	__u32 zero = 0;
+	struct base_scratch *s;
+
 	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 	struct fs_struct *fs = BPF_CORE_READ(task, fs);
 	if (!fs)
@@ -301,8 +305,12 @@ static __always_inline int resolve_base(int dfd, char *out)
 		return w.status == BASE_RUNNING ? BASE_FAILED : w.status;
 
 	if (w.n == 0) {
-		out[0] = '/';
-		out[1] = 0;
+		s = bpf_map_lookup_elem(&base_scratch, &zero);
+		if (!s)
+			return BASE_FAILED;
+		s->buf[0] = '/';
+		s->buf[1] = 0;
+		*len = 1;
 		return BASE_OK;
 	}
 
@@ -311,15 +319,66 @@ static __always_inline int resolve_base(int dfd, char *out)
 	bpf_loop(BASE_MAX_DEPTH + 1, emit_step, &em, 0);
 	if (em.status != BASE_OK)
 		return BASE_FAILED;
+	*len = em.off;
+	return BASE_OK;
+}
 
+/* resolve_join resolves dfd like resolve_into_scratch and, when rest (a
+ * KERNEL string) is non-NULL, appends "/" + rest. The result is copied into
+ * out[BASE_BUF]. ".." and "." in rest are left for userspace to clean. */
+static __always_inline int resolve_join(int dfd, const char *rest, char *out)
+{
+	__u32 len = 0;
+	int st = resolve_into_scratch(dfd, &len);
+	if (st != BASE_OK)
+		return st;
 	__u32 zero = 0;
 	struct base_scratch *s = bpf_map_lookup_elem(&base_scratch, &zero);
 	if (!s)
 		return BASE_FAILED;
+	if (rest) {
+		if (len >= BASE_BUF - 1)
+			return BASE_FAILED;
+		/* Base "/" already ends in a slash: append rest right after it. */
+		__u32 slash = len, pos = len == 1 ? 1 : len + 1;
+		asm volatile("" : "+r"(slash), "+r"(pos));
+		if (len != 1)
+			s->buf[slash & (BASE_BUF - 1)] = '/';
+		long r = bpf_probe_read_kernel_str(&s->buf[pos & (BASE_BUF - 1)], NAME_MAX + 1, rest);
+		if (r <= 1)
+			return BASE_FAILED;
+		if (pos + r - 1 > BASE_BUF - 1)
+			return BASE_FAILED; /* joined path longer than BASE_BUF - 1 */
+	}
 	if (bpf_probe_read_kernel(out, BASE_BUF, s->buf) != 0)
 		return BASE_FAILED;
 	out[BASE_BUF - 1] = 0;
 	return BASE_OK;
+}
+
+/* resolve_base writes the absolute, task-root-relative path of dfd's
+ * directory (or the cwd for AT_FDCWD) into out[BASE_BUF]. Returns BASE_*. */
+static __always_inline int resolve_base(int dfd, char *out)
+{
+	return resolve_join(dfd, NULL, out);
+}
+
+/* base_action maps a BASE_* status to 0 (submit) or -1 (discard), counting
+ * the discards that are a lost observation. */
+static __always_inline int base_action(int st)
+{
+	switch (st) {
+	case BASE_OK:
+		return 0;
+	case BASE_OUTSIDE_ROOT:
+		stat_inc(STAT_BASE_OUTSIDE_ROOT);
+		return -1;
+	case BASE_NO_FD:
+		return -1; /* the syscall itself fails with EBADF: nothing was opened */
+	default:
+		stat_inc(STAT_BASE_RESOLVE_FAILED);
+		return -1;
+	}
 }
 
 /* attach_base fills e->interp with the base directory when e->filename is
@@ -332,18 +391,56 @@ static __always_inline int attach_base(struct event *e, int dfd, int in_root)
 		return 0; /* AT_EMPTY_PATH: no path to record; userspace skips it */
 	if (e->filename[0] == '/' && !in_root)
 		return 0;
-	switch (resolve_base(dfd, e->interp)) {
-	case BASE_OK:
+	return base_action(resolve_base(dfd, e->interp));
+}
+
+/* parse_dev_fd recognises "/dev/fd/<N>" and "/dev/fd/<N>/<rest>" in p (an
+ * event field). That is the name the kernel gives an execveat(dirfd, "rest")
+ * (or execveat(fd, "", AT_EMPTY_PATH)) in bprm->filename. Sets *fd and
+ * *rest_off (-1 when there is no rest). Returns 1 on a match. */
+static __always_inline int parse_dev_fd(const char *p, int *fd, int *rest_off)
+{
+	if (p[0] != '/' || p[1] != 'd' || p[2] != 'e' || p[3] != 'v' ||
+	    p[4] != '/' || p[5] != 'f' || p[6] != 'd' || p[7] != '/')
 		return 0;
-	case BASE_OUTSIDE_ROOT:
-		stat_inc(STAT_BASE_OUTSIDE_ROOT);
-		return -1;
-	case BASE_NO_FD:
-		return -1; /* the syscall itself fails with EBADF: nothing was opened */
-	default:
-		stat_inc(STAT_BASE_RESOLVE_FAILED);
-		return -1;
+	int v = 0;
+	int i;
+#pragma unroll
+	for (i = 8; i < 8 + 9; i++) { /* <= 9 digits: no int overflow */
+		char c = p[i];
+		if (c < '0' || c > '9')
+			break;
+		v = v * 10 + (c - '0');
 	}
+	if (i == 8)
+		return 0;
+	if (p[i] == 0)
+		*rest_off = -1;
+	else if (p[i] == '/')
+		*rest_off = i + 1;
+	else
+		return 0;
+	*fd = v;
+	return 1;
+}
+
+/* resolve_exec_path rewrites dst — an event field holding a copy of the
+ * kernel string src (bprm->filename or bprm->interp) — into an absolute,
+ * container-relative path when it is relative (execve("./run"): relative to
+ * the cwd) or a "/dev/fd/N[/rest]" execveat name (relative to fd N, which is
+ * still open at security_bprm_check). Other absolute paths are kept as named.
+ * Returns 0 to submit, -1 to discard (counted where it is a loss). */
+static __always_inline int resolve_exec_path(char *dst, const char *src)
+{
+	if (dst[0] == 0)
+		return 0;
+	if (dst[0] != '/')
+		return base_action(resolve_join(AT_FDCWD, src, dst));
+	int fd = 0, rest_off = -1;
+	if (!parse_dev_fd(dst, &fd, &rest_off))
+		return 0;
+	const char *rest = rest_off < 0 ? NULL : src + rest_off;
+	return base_action(resolve_join(fd, rest, dst));
 }
 
 /* Userspace populates this map with the cgroup IDs of containers being
@@ -478,7 +575,11 @@ int BPF_KPROBE(kprobe_stat, int dfd, const char *filename)
  * #!/usr/bin/python3 script). For native ELF binaries interp == filename.
  *
  * We use this hook instead of do_execveat_common because bprm is not yet
- * allocated at do_execveat_common entry, making field access unsafe there. */
+ * allocated at do_execveat_common entry, making field access unsafe there.
+ *
+ * bprm->filename is the name as passed: "./run" for a relative execve, and
+ * "/dev/fd/<dirfd>/run" for execveat(dirfd, "run"). resolve_exec_path turns
+ * both into the absolute container path (see resolve_base). */
 SEC("kprobe/security_bprm_check")
 int BPF_KPROBE(kprobe_execve, struct linux_binprm *bprm)
 {
@@ -506,6 +607,17 @@ int BPF_KPROBE(kprobe_execve, struct linux_binprm *bprm)
 	/* bprm->interp: the interpreter (equals filename for ELF binaries) */
 	const char *interp = BPF_CORE_READ(bprm, interp);
 	bpf_probe_read_kernel_str(e->interp, sizeof(e->interp), interp);
+
+	/* Relative ("./run", resolved against the cwd) and execveat
+	 * ("/dev/fd/N/run", resolved against fd N) names become the absolute
+	 * container path now, while the cwd and fd are still the ones the
+	 * kernel used. Both fields, so interp == filename still holds for an
+	 * ELF binary and a relative shebang interpreter resolves too. */
+	if (resolve_exec_path(e->filename, fname) != 0 ||
+	    resolve_exec_path(e->interp, interp) != 0) {
+		bpf_ringbuf_discard(e, 0);
+		return 0;
+	}
 
 	bpf_ringbuf_submit(e, 0);
 	return 0;

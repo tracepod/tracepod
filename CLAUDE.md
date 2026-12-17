@@ -107,7 +107,9 @@ to `fs->root`, so the result is container-relative. Both walks run under `bpf_lo
 `event.interp`; `ringbuf.JoinBase` joins it with the raw string. Unresolvable bases (too
 long > 255 bytes, too deep > 32 components, read fault) are dropped and counted as the
 tolerated `path_read_failed` stage; bases outside the task's root are dropped uncounted
-(diagnostic slot `STAT_BASE_OUTSIDE_ROOT`). Do not go back to `/proc/<pid>/cwd` or
+(diagnostic slot `STAT_BASE_OUTSIDE_ROOT`). The execve probe resolves relative
+`bprm->filename`/`bprm->interp` (cwd) and `/dev/fd/<N>[/<name>]` execveat names (fd N) the
+same way (`resolve_exec_path`) and writes the joined absolute path into the event. Do not go back to `/proc/<pid>/cwd` or
 `/proc/<pid>/fd/<n>` at consume time: the process may have changed directory, closed or
 reused the fd, or exited by then.
 

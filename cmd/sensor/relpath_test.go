@@ -69,3 +69,46 @@ func TestHandleOpenat_RelativePathUsesKernelBase(t *testing.T) {
 		t.Errorf("baseUnresolved = %d, want 2", got)
 	}
 }
+
+// The execve probe resolves "./run" (cwd) and "/dev/fd/N/run" (execveat) to
+// absolute paths in-kernel; userspace cleans them ("." / ".."), records the
+// interpreter separately only when it differs, and still drops anything left
+// relative or under /dev/fd.
+func TestHandleExecve_KernelResolvedPaths(t *testing.T) {
+	const cg = 778
+	r := &cgroupRouter{
+		aggs:     map[uint64]*manifest.Aggregator{cg: manifest.NewAggregator("ctr-exec", "")},
+		denyList: manifest.DefaultDenyList(),
+	}
+
+	// execve("./run") from /app: the kernel joins the cwd with "./run".
+	r.handle(relpathEvent(ringbuf.EventTypeExecve, cg, "/app/./run", "/app/./run"))
+	// execve("../tools/x") from /app/bin.
+	r.handle(relpathEvent(ringbuf.EventTypeExecve, cg, "/app/bin/../tools/x", "/app/bin/../tools/x"))
+	// Script run by relative path: interp from the shebang differs.
+	r.handle(relpathEvent(ringbuf.EventTypeExecve, cg, "/app/./start.sh", "/bin/sh"))
+	// Unresolved forms never reach the manifest.
+	r.handle(relpathEvent(ringbuf.EventTypeExecve, cg, "./unresolved", "./unresolved"))
+	r.handle(relpathEvent(ringbuf.EventTypeExecve, cg, "/dev/fd/3/run", "/dev/fd/3/run"))
+
+	files := r.aggs[cg].Snapshot().Files
+	for _, want := range []string{"/app/run", "/app/tools/x", "/app/start.sh", "/bin/sh"} {
+		e, ok := files[want]
+		if !ok {
+			t.Errorf("manifest missing %s", want)
+			continue
+		}
+		found := false
+		for _, m := range e.AccessModes {
+			if m == manifest.AccessExecute {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s recorded without the execute mode: %v", want, e.AccessModes)
+		}
+	}
+	if len(files) != 4 {
+		t.Errorf("manifest has %d entries, want 4: %v", len(files), files)
+	}
+}

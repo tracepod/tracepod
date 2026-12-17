@@ -28,6 +28,14 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
   guessed path; one whose directory lies outside the process's root is not a
   container file and is dropped. The kind e2e runs a fixture that opens files
   only through dirfd- and cwd-relative paths and checks their absolute paths.
+  Executables started by a relative path (`cd /app && ./run`) or through
+  `execveat(dirfd, "run")` were dropped from the profile (the relative name
+  was discarded, and the kernel's `/dev/fd/N/run` name for an `execveat` fell
+  under the `/dev` denylist), so the hardened image lacked the binary. The
+  exec probe now resolves both against the cwd or the dirfd at exec time and
+  records the absolute path; a relative shebang interpreter resolves the
+  same way. The e2e fixture also execs binaries by relative path and through
+  `execveat`, including `AT_EMPTY_PATH`.
   The probe now uses `bpf_loop()`, so the sensor needs Linux 5.17 or newer
   (every tested kernel, including Amazon Linux 2023's 6.1, already is).
 

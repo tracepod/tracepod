@@ -381,7 +381,8 @@ fi
 
 # ── Phase 5c: relative-path resolution ─────────────────────────────────────────
 # A file opened relative to a directory — openat(dirfd, "rel") or
-# chdir(dir) + open("rel") — must be recorded under its real absolute path,
+# chdir(dir) + open("rel"), or exec'd as "./bin" or via execveat(dirfd) — must
+# be recorded under its real absolute path,
 # never as "/rel". hack/e2e/relpath opens its targets ONLY through relative
 # paths (they are created under a staging dir that is then renamed), so the
 # profile must list them under /srv/tp-relpath and nowhere else.
@@ -423,14 +424,17 @@ else
   fi
   # Paths are JSON object keys under .files; grep keeps this jq-free.
   RELPATH_KEYS=$(grep -oE '"/[^"]*"[[:space:]]*:' "${RELPATH_MANIFEST}" | sed -E 's/^"//; s/"[[:space:]]*:$//')
-  for want in /srv/tp-relpath/dirfd/sub/target-dirfd /srv/tp-relpath/cwd/target-cwd /srv/tp-relpath/cwd/target-dotdot; do
+  # relpath-rel is exec'd as "./relpath-rel" and relpath-at via
+  # execveat(dirfd, "relpath-at"): only the exec probe can record them.
+  for want in /srv/tp-relpath/dirfd/sub/target-dirfd /srv/tp-relpath/cwd/target-cwd /srv/tp-relpath/cwd/target-dotdot \
+              /srv/tp-relpath/bin/relpath-rel /srv/tp-relpath/bin/relpath-at /srv/tp-relpath/bin/relpath-empty; do
     if ! grep -qxF "${want}" <<<"${RELPATH_KEYS}"; then
       fail "relpath manifest is missing ${want} (relative open recorded under the wrong path?)"
       grep -F 'target-' <<<"${RELPATH_KEYS}" >&2 || true
       exit 1
     fi
   done
-  BOGUS=$(grep -F 'target-' <<<"${RELPATH_KEYS}" | grep -vE '^/srv/tp-relpath(\.staging)?/' || true)
+  BOGUS=$(grep -E 'target-|relpath-(rel|at|empty)' <<<"${RELPATH_KEYS}" | grep -vE '^/srv/tp-relpath(\.staging)?/' || true)
   if [ -n "${BOGUS}" ]; then
     fail "relpath manifest has target paths outside /srv/tp-relpath: ${BOGUS}"; exit 1
   fi
