@@ -8,9 +8,16 @@ import (
 	_ "embed"
 	"fmt"
 	"io"
+	"structs"
 
 	"github.com/cilium/ebpf"
 )
+
+type openatBaseScratch struct {
+	_     structs.HostLayout
+	Names [32]uint64
+	Buf   [512]int8
+}
 
 // loadOpenat returns the embedded CollectionSpec for openat.
 func loadOpenat() (*ebpf.CollectionSpec, error) {
@@ -65,6 +72,7 @@ type openatProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type openatMapSpecs struct {
 	AllowedCgroups *ebpf.MapSpec `ebpf:"allowed_cgroups"`
+	BaseScratch    *ebpf.MapSpec `ebpf:"base_scratch"`
 	EventLossStats *ebpf.MapSpec `ebpf:"event_loss_stats"`
 	Events         *ebpf.MapSpec `ebpf:"events"`
 }
@@ -96,6 +104,7 @@ func (o *openatObjects) Close() error {
 // It can be passed to loadOpenatObjects or ebpf.CollectionSpec.LoadAndAssign.
 type openatMaps struct {
 	AllowedCgroups *ebpf.Map `ebpf:"allowed_cgroups"`
+	BaseScratch    *ebpf.Map `ebpf:"base_scratch"`
 	EventLossStats *ebpf.Map `ebpf:"event_loss_stats"`
 	Events         *ebpf.Map `ebpf:"events"`
 }
@@ -103,6 +112,7 @@ type openatMaps struct {
 func (m *openatMaps) Close() error {
 	return _OpenatClose(
 		m.AllowedCgroups,
+		m.BaseScratch,
 		m.EventLossStats,
 		m.Events,
 	)

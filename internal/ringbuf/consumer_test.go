@@ -193,3 +193,76 @@ func TestRun_emptyReaderReturnsNil(t *testing.T) {
 		t.Fatalf("Run returned error on empty reader: %v", err)
 	}
 }
+
+func TestJoinBase(t *testing.T) {
+	cases := []struct {
+		name, base, raw, want string
+		ok                    bool
+	}{
+		{"absolute, no base", "", "/etc/passwd", "/etc/passwd", true},
+		{"relative, no base", "", "nginx.conf", "", false},
+		{"empty raw", "/etc", "", "", false},
+		{"empty raw, no base", "", "", "", false},
+		{"relative under base", "/etc/nginx", "nginx.conf", "/etc/nginx/nginx.conf", true},
+		{"dirfd-relative subpath", "/var/cache", "apk/APKINDEX.tar.gz", "/var/cache/apk/APKINDEX.tar.gz", true},
+		{"base is root", "/", "app.rb", "/app.rb", true},
+		{"dot", "/srv/app", ".", "/srv/app", true},
+		{"dot slash", "/srv/app", "./config.yml", "/srv/app/config.yml", true},
+		{"dotdot", "/srv/app/sub", "../config.yml", "/srv/app/config.yml", true},
+		{"dotdot above root", "/srv", "../../../etc/passwd", "/etc/passwd", true},
+		{"trailing slash in raw", "/proc", "thread-self/fd/", "/proc/thread-self/fd", true},
+		{"trailing slash in base", "/usr/lib/", "libz.so.1", "/usr/lib/libz.so.1", true},
+		{"RESOLVE_IN_ROOT absolute raw", "/run/x/rootfs", "/etc/hosts", "/run/x/rootfs/etc/hosts", true},
+		{"relative base rejected", "etc", "passwd", "", false},
+		{"double slashes", "/usr//share", "zoneinfo//UTC", "/usr/share/zoneinfo/UTC", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := ringbuf.JoinBase(c.base, c.raw)
+			if got != c.want || ok != c.ok {
+				t.Fatalf("JoinBase(%q, %q) = (%q, %v), want (%q, %v)", c.base, c.raw, got, ok, c.want, c.ok)
+			}
+		})
+	}
+}
+
+// The kernel carries the base directory of a relative openat/stat path in the
+// interp field; for execve the same field is the interpreter and must never be
+// read as a base.
+func TestEvent_BasePathAndResolvedPath(t *testing.T) {
+	cases := []struct {
+		name     string
+		typ      uint32
+		filename string
+		interp   string
+		wantBase string
+		wantPath string
+		wantOK   bool
+	}{
+		{"openat relative", ringbuf.EventTypeOpenat, "ca-certificates.list", "/etc/apk/protected_paths.d", "/etc/apk/protected_paths.d", "/etc/apk/protected_paths.d/ca-certificates.list", true},
+		{"openat absolute", ringbuf.EventTypeOpenat, "/etc/passwd", "", "", "/etc/passwd", true},
+		{"openat relative without base", ringbuf.EventTypeOpenat, "11", "", "", "", false},
+		{"stat relative", ringbuf.EventTypeStat, "os.py", "/usr/lib/python3.12", "/usr/lib/python3.12", "/usr/lib/python3.12/os.py", true},
+		{"execve interp is not a base", ringbuf.EventTypeExecve, "/app/run.sh", "/bin/sh", "", "/app/run.sh", true},
+		{"mmap basename has no base", ringbuf.EventTypeMmap, "libc.so.6", "", "", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rd := &mockReader{records: []cilebpf.Record{makeRecord(c.typ, 1, 2, 0, "x", c.filename, c.interp)}}
+			var got []ringbuf.Event
+			if err := ringbuf.New(rd, func(e ringbuf.Event) { got = append(got, e) }).Run(); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if len(got) != 1 {
+				t.Fatalf("got %d events, want 1", len(got))
+			}
+			if b := got[0].BasePath(); b != c.wantBase {
+				t.Errorf("BasePath() = %q, want %q", b, c.wantBase)
+			}
+			p, ok := got[0].ResolvedPath()
+			if p != c.wantPath || ok != c.wantOK {
+				t.Errorf("ResolvedPath() = (%q, %v), want (%q, %v)", p, ok, c.wantPath, c.wantOK)
+			}
+		})
+	}
+}

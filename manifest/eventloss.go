@@ -70,10 +70,11 @@ const (
 	// container start, or in-flight events after stop. Counted in userspace.
 	LossStageUntrackedCgroup = "untracked_cgroup"
 
-	// ToleratedStagePathReadFailed counts openat events discarded because
-	// bpf_probe_read_user_str() faulted on the userspace filename pointer (the
-	// reservation succeeded but the path was unreadable, so the file open went
-	// unidentified). Counted in-kernel (a per-CPU map). It is a TOLERATED loss: a
+	// ToleratedStagePathReadFailed counts openat/stat events discarded because
+	// bpf_probe_read_user_str() faulted on the userspace filename pointer, or
+	// because the base directory of a relative path (the dirfd's directory, or
+	// the cwd) could not be resolved in-kernel (the reservation succeeded but
+	// the path could not be identified, so the file open went unidentified). Counted in-kernel (a per-CPU map). It is a TOLERATED loss: a
 	// counted observation lost for a reason with a known intrinsic floor, reported
 	// in event_loss.tolerated and gated by the consumer's own ceiling — never
 	// folded into event_loss.total. See the package audit above.

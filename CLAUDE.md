@@ -79,8 +79,8 @@ docs/            Architecture overview
 Full detail in `docs/architecture.md`. Summary:
 
 1. **eBPF sensor** attaches THREE kprobes:
-   - `kprobe/do_sys_openat2` — file opens; raw user-space path captured; relative paths
-     resolved in userspace via `/proc/<pid>/cwd` + `cgroup.procs` fallback (see below)
+   - `kprobe/do_sys_openat2` — file opens; raw user-space path captured; for relative
+     paths the dirfd/cwd base directory is resolved in-kernel (see below)
    - `kprobe/security_bprm_check` — execve; captures binary path + shebang interpreter
    - `kprobe/security_mmap_file` — PROT_EXEC mmap; basename-only; correlated against
      paths already recorded by the openat probe
@@ -97,20 +97,21 @@ Full detail in `docs/architecture.md`. Summary:
 
 5. **Hardener** — reads manifest → resolves ELF deps → builds scratch OCI layer → push
 
-## CWD Resolution (critical for relative-path openat events)
+## Relative path resolution (critical for openat(dirfd, ...) / AT_FDCWD events)
 
-`bpf_get_current_pid_tgid()` returns the PID in the outermost kernel PID namespace.
-In nested environments (e.g. kind-in-Lima VM) the sensor's `/proc` only exposes
-kind-node-level PIDs, so a direct `/proc/<bpf_pid>/cwd` readlink fails silently.
-
-The fallback (`cwdForEvent` in `cmd/sensor/main.go`):
-1. Try `os.Readlink("/proc/<bpf_pid>/cwd")` — fast path, works in production (hostPID:true)
-2. If that fails, read `<cgroupFSPath>/cgroup.procs` to get a locally-visible PID,
-   then readlink its cwd
-
-`cgroupFSPath` is passed from the NRI `onStart` callback down to the router and stored
-per cgroup. This path comes from `ctr.GetLinux().GetCgroupsPath()` resolved to the
-absolute `/sys/fs/cgroup/...` path.
+`resolve_base` in `internal/probe/openat.c` resolves the base directory of a relative
+openat/stat path in the kernel at syscall time: the dirfd's `f_path` (via the task's fd
+table) or `fs->pwd` for `AT_FDCWD`, walked up `d_parent` and across mounts (`struct mount`)
+to `fs->root`, so the result is container-relative. Both walks run under `bpf_loop()`
+(a plain bounded loop exceeds the verifier's 1M instruction limit). The base is carried in
+`event.interp`; `ringbuf.JoinBase` joins it with the raw string. Unresolvable bases (too
+long > 255 bytes, too deep > 32 components, read fault) are dropped and counted as the
+tolerated `path_read_failed` stage; bases outside the task's root are dropped uncounted
+(diagnostic slot `STAT_BASE_OUTSIDE_ROOT`). The execve probe resolves relative
+`bprm->filename`/`bprm->interp` (cwd) and `/dev/fd/<N>[/<name>]` execveat names (fd N) the
+same way (`resolve_exec_path`) and writes the joined absolute path into the event. Do not go back to `/proc/<pid>/cwd` or
+`/proc/<pid>/fd/<n>` at consume time: the process may have changed directory, closed or
+reused the fd, or exited by then.
 
 ## Testing Patterns
 
@@ -136,9 +137,8 @@ test(hardener): add elf resolver edge-case tests
 **`CGO_ENABLED=0` must be preserved.** Every binary must build with `CGO_ENABLED=0 go build ./...`.
 Do not introduce any cgo dependency.
 
-**Do NOT use `bpf_d_path()`.** It is blocked by the BPF verifier in kprobe context, and
-overlayfs dentry is not visible in the container's mount namespace — it returns errors
-consistently in containerised overlay2 environments. CWD resolution uses `/proc` + `cgroup.procs`.
+**Do NOT use `bpf_d_path()`.** It is blocked by the BPF verifier in kprobe context.
+Relative-path bases are resolved with the CO-RE dentry walk in `resolve_base` instead.
 
 **Correctness over features.** A minimised image that crashes in production is unacceptable.
 The ELF dependency resolver must handle `rpath`, `RUNPATH`, `LD_LIBRARY_PATH`, `/etc/ld.so.conf.d/`

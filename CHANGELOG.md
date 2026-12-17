@@ -6,6 +6,39 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A file opened relative to a directory was recorded under the wrong path, so
+  it was missing from the hardened image. `openat(dirfd, "rel")` ignored the
+  dirfd and was joined with the process's cwd, and `AT_FDCWD` paths were joined
+  with whatever `/proc/<pid>/cwd` showed when the event was read, after the
+  process may have changed directory or exited. Profiles of `nginx:1.27-alpine`
+  listed `/APKINDEX.*.tar.gz` and `/ca-certificates.list` instead of
+  `/var/cache/apk/APKINDEX.*.tar.gz` and
+  `/etc/apk/protected_paths.d/ca-certificates.list`, plus entries such as
+  `/5`, `/11`, `/self/setgroups` and `/thread-self/fd` from the container
+  runtime's opens under `/proc`. The sensor now resolves the directory a
+  relative `openat`/`openat2`/`fstatat` path refers to in the kernel, at
+  syscall time (the dirfd's directory, or the cwd for `AT_FDCWD`, walked up to
+  the process's root so paths stay container-relative), and joins it with the
+  relative path in userspace. `openat2` `RESOLVE_IN_ROOT` paths are resolved
+  against the dirfd. An open whose directory cannot be resolved (longer than
+  255 bytes, deeper than 32 components, or a kernel read fault) is dropped and
+  counted in `event_loss.tolerated.path_read_failed`, never recorded under a
+  guessed path; one whose directory lies outside the process's root is not a
+  container file and is dropped. The kind e2e runs a fixture that opens files
+  only through dirfd- and cwd-relative paths and checks their absolute paths.
+  Executables started by a relative path (`cd /app && ./run`) or through
+  `execveat(dirfd, "run")` were dropped from the profile (the relative name
+  was discarded, and the kernel's `/dev/fd/N/run` name for an `execveat` fell
+  under the `/dev` denylist), so the hardened image lacked the binary. The
+  exec probe now resolves both against the cwd or the dirfd at exec time and
+  records the absolute path; a relative shebang interpreter resolves the
+  same way. The e2e fixture also execs binaries by relative path and through
+  `execveat`, including `AT_EMPTY_PATH`.
+  The probe now uses `bpf_loop()`, so the sensor needs Linux 5.17 or newer
+  (every tested kernel, including Amazon Linux 2023's 6.1, already is).
+
 ## [0.2.21] - 2026-12-14
 
 ### Fixed

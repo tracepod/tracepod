@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"path"
 	"sync/atomic"
 
 	ebpfringbuf "github.com/cilium/ebpf/ringbuf"
@@ -35,7 +36,7 @@ type Event struct {
 	FlagsOrProt uint64 // openat: open_how.flags; mmap: vm_flags; execve: 0
 	Comm        [16]byte
 	Filename    [256]byte
-	Interp      [256]byte // execve: script interpreter path; else empty
+	Interp      [256]byte // execve: script interpreter path; openat/stat: base directory of a relative path (BasePath); else empty
 }
 
 // Path returns the null-terminated filename from the event.
@@ -47,6 +48,52 @@ func (e Event) Process() string { return nullTerminated(e.Comm[:]) }
 // InterpPath returns the null-terminated interpreter path from an execve event.
 // For native ELF binaries this equals Path(). Empty for non-execve events.
 func (e Event) InterpPath() string { return nullTerminated(e.Interp[:]) }
+
+// BasePath returns, for an openat or stat event whose Path() is relative, the
+// absolute directory the path is relative to (the dirfd's directory, or the
+// cwd for AT_FDCWD), resolved in-kernel at syscall time relative to the
+// task's root — so it is container-relative. The kernel carries it in the
+// Interp field, which is otherwise empty for these events. Empty for absolute
+// paths, and for execve/mmap events (where Interp means something else).
+func (e Event) BasePath() string {
+	if e.Type != EventTypeOpenat && e.Type != EventTypeStat {
+		return ""
+	}
+	return nullTerminated(e.Interp[:])
+}
+
+// ResolvedPath returns the absolute, container-relative path an openat or
+// stat event names: Path() itself when it is absolute, else Path() joined with
+// BasePath(). ok is false when the path is empty, or relative without a base
+// directory (the kernel program discards those itself, so this is defensive).
+// See JoinBase.
+func (e Event) ResolvedPath() (string, bool) {
+	return JoinBase(e.BasePath(), e.Path())
+}
+
+// JoinBase joins a raw openat/stat path with the base directory the kernel
+// resolved for it. base is "" for an absolute raw path; otherwise it is the
+// absolute directory of the dirfd (or the cwd for AT_FDCWD). For openat2
+// with RESOLVE_IN_ROOT the base is set even for an absolute raw path, which
+// is then relative to it. Returns ok=false for an empty raw path or a relative
+// raw path without an absolute base. The result is lexically cleaned (".."
+// never climbs above "/"); an absolute raw path without a base is returned
+// unchanged, for the caller's own cleaning.
+func JoinBase(base, raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	if base == "" {
+		if raw[0] != '/' {
+			return "", false
+		}
+		return raw, true
+	}
+	if base[0] != '/' {
+		return "", false
+	}
+	return path.Join(base, raw), true
+}
 
 // Reader is satisfied by *ebpf/ringbuf.Reader. Declared as an interface so
 // tests can inject a mock without a running kernel.

@@ -76,8 +76,8 @@ func OpenWith(opts Options) (*Probe, error) {
 		objs.Close()
 	}
 
-	// Three kprobes always: openat (raw path capture + userspace CWD resolution
-	// for relative paths), execve (absolute binary path), mmap PROT_EXEC
+	// Three kprobes always: openat (raw path capture + in-kernel base directory
+	// resolution for relative paths), execve (absolute binary path), mmap PROT_EXEC
 	// (basename correlated against openat-recorded full paths). A fourth —
 	// vfs_fstatat, existence checks — attaches only when opts.TraceStat is set.
 	attachments := []struct {
@@ -160,8 +160,11 @@ var lossStatIndex = []struct {
 	idx   uint32
 	stage string
 }{
-	{0, manifest.LossStageBPFReserveFailed},    // STAT_RESERVE_FAILED   (hard)
-	{1, manifest.ToleratedStagePathReadFailed}, // STAT_PATH_READ_FAILED (tolerated)
+	{0, manifest.LossStageBPFReserveFailed},    // STAT_RESERVE_FAILED      (hard)
+	{1, manifest.ToleratedStagePathReadFailed}, // STAT_PATH_READ_FAILED    (tolerated)
+	{2, manifest.ToleratedStagePathReadFailed}, // STAT_BASE_RESOLVE_FAILED (tolerated: a relative path's base directory could not be resolved)
+	// Slot 3 (STAT_BASE_OUTSIDE_ROOT) is diagnostic only and not reported as
+	// loss: a base directory outside the task's root is not a container path.
 }
 
 // LossStats reads the in-kernel per-CPU event-loss counters and returns the
@@ -185,7 +188,7 @@ func (p *Probe) LossStats() (map[string]uint64, error) {
 		for _, v := range perCPU {
 			total += v
 		}
-		out[s.stage] = total
+		out[s.stage] += total // several slots may feed one stage
 	}
 	return out, nil
 }

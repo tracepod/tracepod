@@ -79,7 +79,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -89,7 +88,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -310,6 +308,7 @@ type cgroupRouter struct {
 	probe           *probe.Probe      // BPF-side counters (reserve/read failures)
 	consumer        *ringbuf.Consumer // decode_failed counter; set in main before plugin.Start
 	untrackedCgroup atomic.Uint64     // events for an allowed cgroup with no live aggregator
+	baseUnresolved  atomic.Uint64     // relative openat/stat paths that arrived without a base directory (tolerated path_read_failed)
 
 	// flushes delivers captured profiles (file write, workload lookup wait,
 	// POST) off the NRI hook goroutine; see flushqueue.go.
@@ -363,6 +362,10 @@ func (r *cgroupRouter) ReadLoss() manifest.LossReport {
 				by[k] = v
 			}
 		}
+		// A relative path that reached userspace without a base directory is
+		// the same class as a kernel-side unresolved base (an open that went
+		// unidentified), so it joins the tolerated path_read_failed stage.
+		tol[manifest.ToleratedStagePathReadFailed] += r.baseUnresolved.Load()
 	} else {
 		fmt.Fprintf(os.Stderr, "sensor: event_loss BPF counters unreadable (%v) — reporting not_instrumented\n", err)
 		// Every BPF-sourced stage (hard and tolerated) is uncountable this read.
@@ -972,28 +975,13 @@ func (r *cgroupRouter) handle(e ringbuf.Event) {
 // handleOpenat processes an openat event: filters noise and records the file
 // access with the appropriate read/write modes.
 //
-// The kprobe captures the raw user-space path string. Absolute paths are
-// passed directly to cleanPath. Relative paths (e.g. "app.rb" opened via
-// openat(AT_FDCWD, "app.rb")) are resolved against the process's CWD by
-// reading /proc/<pid>/cwd — the process is still inside the syscall when
-// the ring buffer event is consumed, so the /proc entry is always valid.
+// The kprobe captures the raw user-space path string. For a relative path
+// (openat(dirfd, "rel") or openat(AT_FDCWD, "rel")) the kernel program also
+// resolves, at syscall time, the directory the path is relative to and carries
+// it in the event (Event.BasePath); eventPath joins the two. See
+// resolve_base in internal/probe/openat.c.
 func (r *cgroupRouter) handleOpenat(e ringbuf.Event) {
-	raw := e.Path()
-	if raw == "" {
-		return
-	}
-
-	var path string
-	if raw[0] == '/' {
-		path = r.cleanPath(raw)
-	} else {
-		r.mu.RLock()
-		cgFSPath := r.cgroupFSPath[e.CgroupID]
-		r.mu.RUnlock()
-		if cwd := cwdForEvent(e.Pid, cgFSPath); cwd != "" {
-			path = r.cleanPath(filepath.Join(cwd, raw))
-		}
-	}
+	path := r.eventPath(e)
 	if path == "" {
 		return
 	}
@@ -1008,6 +996,30 @@ func (r *cgroupRouter) handleOpenat(e ringbuf.Event) {
 	if r.verbose {
 		fmt.Fprintf(os.Stderr, "pid=%d cgroup=%d comm=%s file=%s\n", e.Pid, e.CgroupID, e.Process(), path)
 	}
+}
+
+// eventPath returns the cleaned, container-relative path of an openat or stat
+// event, or "" when the event must not be recorded (empty path, denylisted, or
+// a relative path that arrived without a kernel-resolved base directory).
+func (r *cgroupRouter) eventPath(e ringbuf.Event) string {
+	raw := e.Path()
+	if raw == "" {
+		return ""
+	}
+	joined, ok := e.ResolvedPath()
+	if !ok {
+		// The kernel program resolves the base of every relative path it
+		// submits and discards (and counts) the ones it cannot resolve, so
+		// this is a defensive path: count it with the same tolerated stage
+		// rather than record the path under a guessed directory.
+		r.baseUnresolved.Add(1)
+		if r.verbose {
+			fmt.Fprintf(os.Stderr, "pid=%d cgroup=%d comm=%s dropped relative path %q: no base directory\n",
+				e.Pid, e.CgroupID, e.Process(), raw)
+		}
+		return ""
+	}
+	return r.cleanPath(joined)
 }
 
 // handleExecve processes an execve event: records the binary (and script
@@ -1043,25 +1055,10 @@ func (r *cgroupRouter) handleExecve(e ringbuf.Event) {
 // handleStat processes a stat-family existence check (--trace-stat, schema
 // v4). Interpreters prove files are required without opening them — CPython
 // stats a module's .py source and loads only the cached pyc — so existence
-// checks are load-bearing observations. Relative paths resolve via the same
-// CWD machinery as openat.
+// checks are load-bearing observations. Relative paths resolve against the
+// kernel-resolved base directory, as for openat.
 func (r *cgroupRouter) handleStat(e ringbuf.Event) {
-	raw := e.Path()
-	if raw == "" {
-		return
-	}
-
-	var path string
-	if raw[0] == '/' {
-		path = r.cleanPath(raw)
-	} else {
-		r.mu.RLock()
-		cgFSPath := r.cgroupFSPath[e.CgroupID]
-		r.mu.RUnlock()
-		if cwd := cwdForEvent(e.Pid, cgFSPath); cwd != "" {
-			path = r.cleanPath(filepath.Join(cwd, raw))
-		}
-	}
+	path := r.eventPath(e)
 	if path == "" {
 		return
 	}
@@ -1096,54 +1093,12 @@ func (r *cgroupRouter) handleMmap(e ringbuf.Event) {
 	agg.MergeAccessModeByBasename(basename, manifest.AccessMmap, time.Now())
 }
 
-// cwdForEvent resolves the CWD for the process that emitted the given event.
-//
-// bpf_get_current_pid_tgid() returns PIDs in the kernel's initial (outermost)
-// PID namespace. In production Kubernetes (hostPID:true, no nesting), the
-// sensor's /proc uses that same namespace and the direct readlink works.
-//
-// In nested environments (e.g. kind-in-Lima VM), the sensor's /proc shows
-// kind-node-level PIDs while BPF reports Lima VM PIDs. The fallback reads
-// cgroup.procs from the container's cgroup directory to obtain a local PID,
-// then reads /proc/<local_pid>/cwd. cgroupFSPath must be the absolute path to
-// the container's cgroup directory under /sys/fs/cgroup; pass "" to skip.
-func cwdForEvent(bpfPid uint32, cgroupFSPath string) string {
-	// Production fast path: BPF PID is visible in sensor's /proc.
-	if cwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", bpfPid)); err == nil {
-		return cwd
-	}
-	// Nested-environment fallback: find a local PID from cgroup.procs.
-	if cgroupFSPath == "" {
-		return ""
-	}
-	procsFile := cgroupFSPath + "/cgroup.procs"
-	data, err := os.ReadFile(procsFile)
-	if err != nil {
-		return ""
-	}
-	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
-		localPid, err := strconv.ParseUint(string(line), 10, 32)
-		if err != nil {
-			continue
-		}
-		if cwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", localPid)); err == nil {
-			return cwd
-		}
-	}
-	return ""
-}
-
 // cleanPath validates and normalises a kernel-supplied path. Returns "" if the
 // path should be discarded (relative, root, or denylist match).
 func (r *cgroupRouter) cleanPath(path string) string {
-	// kprobe/do_sys_openat2 events may carry relative paths; those are resolved
-	// in handleOpenat via /proc/<pid>/cwd before reaching cleanPath.
-	// The absolute-path guard here covers the mmap probe (basename-only) and
-	// acts as a safety net for any unexpected relative paths.
+	// Relative openat/stat paths are joined with their kernel-resolved base
+	// directory (eventPath) before reaching cleanPath. The absolute-path guard
+	// here drops anything still relative (e.g. a relative execve path).
 	if len(path) == 0 || path[0] != '/' {
 		return ""
 	}
