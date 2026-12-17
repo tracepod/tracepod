@@ -6,6 +6,8 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+## [0.2.22] - 2026-12-17
+
 ### Fixed
 
 - A file opened relative to a directory was recorded under the wrong path, so
@@ -736,7 +738,8 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 - `schema_version` changed type from string (`"1"`) to integer (`2`). Consumers
   must treat a string `schema_version` (or its absence) as a legacy v1 profile.
 
-[Unreleased]: https://github.com/tracepod/tracepod/compare/v0.2.21...HEAD
+[Unreleased]: https://github.com/tracepod/tracepod/compare/v0.2.22...HEAD
+[0.2.22]: https://github.com/tracepod/tracepod/compare/v0.2.21...v0.2.22
 [0.2.21]: https://github.com/tracepod/tracepod/compare/v0.2.20...v0.2.21
 [0.2.20]: https://github.com/tracepod/tracepod/compare/v0.2.19...v0.2.20
 [0.2.19]: https://github.com/tracepod/tracepod/compare/v0.2.18...v0.2.19
