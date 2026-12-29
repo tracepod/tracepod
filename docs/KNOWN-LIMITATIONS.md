@@ -689,7 +689,17 @@ Python case.** The general stat-blindness remains for other existence-probe patt
   resolution and deterministically adds the implied files: every `__pycache__` pyc adds
   its sibling `.py` when present in the source image (`source=inferred-runtime`, with
   `inferred_from` audit trail). It also normalizes transient atomic-write pyc names
-  (`<mod>.pyc.<digits>`) to their final path.
+  (`<mod>.pyc.<digits>`) to their final path. For every CPython standard library
+  directory the profile touches (`<prefix>/lib/python3.N`, `lib64` and the
+  free-threaded `python3.Nt` included, so both the official images' `/usr/local` and
+  Debian's `/usr`), it also keeps the two landmarks CPython's `getpath` stats at
+  startup to find `sys.prefix` and `sys.exec_prefix`: `<stdlib>/os.py` (or the
+  sourceless `<stdlib>/os.pyc` when there is no `os.py`) and the `<stdlib>/lib-dynload`
+  directory entry (not its contents). From 3.11 on, `os` is a frozen module, so
+  `os.py` is stat'd but never opened; without it the minimized interpreter prints
+  `Could not find platform independent libraries <prefix>` at every start and falls
+  back to its compiled-in prefix. The zip landmark (`lib/python3NN.zip`) is only
+  tested for existence, so a missing one needs nothing.
 - Curated per-runtime baseline presets (dashboard: `runtime-python3.11/12/13`) cover
   known-but-not-derivable gaps such as `encodings/` and `lib-dynload/`.
 - A smoke test (`--smoke-test`) remains the safety net: a hardened image that cannot

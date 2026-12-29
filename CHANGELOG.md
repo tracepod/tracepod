@@ -6,6 +6,21 @@ adheres to [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A hardened CPython image printed `Could not find platform independent
+  libraries <prefix>` at every start (seen on `python:3.12-alpine`,
+  `python:3.12-slim` and Debian's own `python3`). At startup CPython's
+  `getpath` stats `<prefix>/lib/python3.N/os.py` to find `sys.prefix`, and
+  since 3.11 `os` is a frozen module, so that file is never opened and was not
+  in the profile. The runtime companion rules now keep the prefix and
+  exec_prefix landmarks for every standard library directory the profile
+  touches: `lib/python3.N/os.py` (or a sourceless `os.pyc`) and the
+  `lib/python3.N/lib-dynload` directory entry, for `/usr/local`, `/usr`,
+  `lib64` and free-threaded `python3.Nt` layouts. Only those paths are added,
+  recorded as `inferred-runtime`. Python 3.10 imports `os` from its bytecode
+  cache, which the existing pyc-to-source rule already covered.
+
 ## [0.2.22] - 2026-12-17
 
 ### Fixed

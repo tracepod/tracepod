@@ -127,7 +127,7 @@ Each file carries an `observation_source` that records how it was discovered:
 |--------|---------|
 | `direct` | Observed by eBPF kprobe |
 | `inferred-elf` | ELF shared library dependency resolved from a `direct` binary |
-| `inferred-runtime` | Language-runtime companion rule (e.g. a CPython `__pycache__` pyc implies its sibling `.py` source, which the interpreter stats but never opens) |
+| `inferred-runtime` | Language-runtime companion rule (e.g. a CPython `__pycache__` pyc implies its sibling `.py` source, which the interpreter stats but never opens; CPython's `getpath` landmarks `lib/python3.N/os.py` and `lib-dynload`) |
 | `directory-inclusion` | Safe-mode directory expansion |
 | `manual` | Added explicitly via `--include` flag |
 
